@@ -74,8 +74,9 @@ class PropertyListItem(TypedDict, total=False):
     one_line: str | None
     epc_rating: str | None
     epc_unverified: bool
-    # Analysis JSON for fit_score computation in routes
+    # Keep the original JSON alongside the validated object used by the dashboard.
     analysis_json: str | None
+    quality_analysis: PropertyQualityAnalysis | None
     # User status (Ticket 7)
     user_status: str | None
     # Price history (Ticket 10)
@@ -92,12 +93,11 @@ class PropertyListItem(TypedDict, total=False):
 class PropertyDetailItem(PropertyListItem, total=False):
     """Shape of dicts returned by get_property_detail.
 
-    Extends PropertyListItem with images and parsed quality analysis.
+    Extends PropertyListItem with images and retained listing evidence.
     """
 
     description: str | None
     ward: str | None
-    quality_analysis: PropertyQualityAnalysis | None
     analysed_at: str | None
     gallery_images: list[PropertyImage]
     floorplan_images: list[PropertyImage]

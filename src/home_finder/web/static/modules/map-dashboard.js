@@ -10,8 +10,6 @@ if (mapEl && resultsEl) {
   let dashMap = null;
   let cluster = null;
   let mapInitialized = false;
-  let markersByPropertyId = {};
-  let pinnedCardRequestId = 0;
 
   function mapUnavailable() {
     if (dashMap) dashMap.remove();
@@ -70,14 +68,25 @@ if (mapEl && resultsEl) {
 
   function createPricePillIcon(price, id, isOffMarket) {
     const formatted = "\u00A3" + Number(price).toLocaleString();
-    const cls = "price-pill" + (isOffMarket ? " price-pill-off-market" : "");
+    const pill = document.createElement("div");
+    pill.className = "price-pill" + (isOffMarket ? " price-pill-off-market" : "");
+    pill.dataset.propertyId = id;
+    pill.textContent = formatted;
     return L.divIcon({
       className: "price-pill-marker",
-      html: '<div class="' + cls + '" data-property-id="' + id + '">' + formatted + "</div>",
+      html: pill,
       iconSize: null,
       iconAnchor: [30, 15],
       popupAnchor: [0, -18],
     });
+  }
+
+  function findPill(id) {
+    return mapEl.querySelector('.price-pill[data-property-id="' + CSS.escape(id) + '"]');
+  }
+
+  function findCard(id) {
+    return resultsEl.querySelector('.property-card[data-property-id="' + CSS.escape(id) + '"]');
   }
 
   function buildRichPopup(p) {
@@ -86,10 +95,21 @@ if (mapEl && resultsEl) {
 
     const beds = p.bedrooms === 0 ? "Studio" : p.bedrooms + " bed";
     const titleText = beds + " \u2014 " + (p.postcode || "Property");
-    if (p.image_url) {
+    // Off-page homes get their thumbnail when the pinned card arrives. Reuse
+    // that lookup so the map and grid share the same cached image.
+    const cardImage = findCard(p.id)?.querySelector("img.card-image");
+    if (cardImage) {
       const img = document.createElement("img");
       img.className = "map-popup-img";
-      img.src = p.image_url;
+      img.onerror = function () {
+        // The cache may have changed since the card was rendered.
+        if (p.image_url && img.getAttribute("src") !== p.image_url) {
+          img.src = p.image_url;
+        } else {
+          img.remove();
+        }
+      };
+      img.src = cardImage.getAttribute("src");
       img.alt = titleText;
       container.appendChild(img);
     }
@@ -148,7 +168,7 @@ if (mapEl && resultsEl) {
     if (p.value_rating) {
       const badge = document.createElement("span");
       badge.className = "value-badge value-" + p.value_rating;
-      badge.textContent = p.value_rating;
+      badge.textContent = p.value_rating + " value (unverified)";
       badge.style.marginTop = "4px";
       badge.style.marginLeft = "4px";
       badge.style.display = "inline-block";
@@ -160,18 +180,22 @@ if (mapEl && resultsEl) {
 
   function attachMarkerEvents(marker, p) {
     marker.on("mouseover", function () {
-      const card = resultsEl.querySelector('.property-card[data-property-id="' + p.id + '"]');
+      const card = findCard(p.id);
       if (card) {
         card.classList.add("card-highlighted");
         card.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     });
     marker.on("mouseout", function () {
-      const card = resultsEl.querySelector('.property-card[data-property-id="' + p.id + '"]');
+      const card = findCard(p.id);
       if (card) card.classList.remove("card-highlighted");
     });
-    marker.on("click", async function () {
-      const card = resultsEl.querySelector('.property-card[data-property-id="' + p.id + '"]');
+    marker.on("popupopen", async function () {
+      const pill = findPill(p.id);
+      if (pill) pill.classList.add("active");
+      const card = findCard(p.id);
+      const prev = resultsEl.querySelector(".pinned-card");
+      if (prev && !prev.contains(card)) prev.remove();
       if (card) {
         card.scrollIntoView({ behavior: "smooth", block: "center" });
         card.classList.add("card-highlighted");
@@ -179,10 +203,6 @@ if (mapEl && resultsEl) {
         return;
       }
       // Card not on current page -- fetch and pin it at top of results
-      const prev = resultsEl.querySelector(".pinned-card");
-      if (prev) prev.remove();
-
-      const thisRequest = ++pinnedCardRequestId;
       const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const fadeMs = reducedMotion ? 0 : 300;
 
@@ -206,11 +226,13 @@ if (mapEl && resultsEl) {
         const r = await fetch("/property/" + encodeURIComponent(p.id) + "/card");
         if (!r.ok) throw new Error(r.status);
         const html = await r.text();
-        if (thisRequest !== pinnedCardRequestId) return;
+        // A new selection, dismissal or filter swap removes the old wrapper.
+        // A late response must never scroll or redirect the user away.
+        if (!wrapper.isConnected) return;
         // Fade out skeleton
         inner.classList.add("fade-out");
         setTimeout(function () {
-          if (thisRequest !== pinnedCardRequestId) return;
+          if (!wrapper.isConnected) return;
           // TRUST BOUNDARY: HTML from /property/{id}/card is server-rendered
           // with Jinja2 auto-escaping. DOMParser used instead of innerHTML;
           // content is trusted first-party markup.
@@ -223,23 +245,20 @@ if (mapEl && resultsEl) {
           inner.classList.remove("fade-out");
           const pinned = wrapper.querySelector(".property-card");
           if (pinned) {
+            if (marker.isPopupOpen()) marker.getPopup().update();
             pinned.scrollIntoView({ behavior: "smooth", block: "center" });
             pinned.classList.add("card-highlighted");
             setTimeout(function () { pinned.classList.remove("card-highlighted"); }, 2000);
           }
         }, fadeMs);
       } catch {
-        if (thisRequest !== pinnedCardRequestId) return;
+        if (!wrapper.isConnected) return;
         wrapper.remove();
         window.location.href = "/property/" + encodeURIComponent(p.id);
       }
     });
-    marker.on("popupopen", function () {
-      const pill = mapEl.querySelector('.price-pill[data-property-id="' + p.id + '"]');
-      if (pill) pill.classList.add("active");
-    });
     marker.on("popupclose", function () {
-      const pill = mapEl.querySelector('.price-pill[data-property-id="' + p.id + '"]');
+      const pill = findPill(p.id);
       if (pill) pill.classList.remove("active");
     });
   }
@@ -247,16 +266,15 @@ if (mapEl && resultsEl) {
   function buildMarkers(data) {
     if (cluster) dashMap.removeLayer(cluster);
     cluster = L.markerClusterGroup({ maxClusterRadius: 40 });
-    markersByPropertyId = {};
 
     for (let i = 0; i < data.length; i++) {
       const p = data[i];
       const icon = createPricePillIcon(p.price, p.id, p.is_off_market);
       const marker = L.marker([p.lat, p.lon], { icon: icon });
-      marker.bindPopup(buildRichPopup(p), { maxWidth: 280, minWidth: 220 });
+      // Setting img.src starts a request even for a detached popup element.
+      marker.bindPopup(() => buildRichPopup(p), { maxWidth: 280, minWidth: 220 });
       attachMarkerEvents(marker, p);
       cluster.addLayer(marker);
-      markersByPropertyId[p.id] = marker;
     }
 
     dashMap.addLayer(cluster);
@@ -290,7 +308,7 @@ if (mapEl && resultsEl) {
     const card = e.target.closest(".property-card[data-property-id]");
     if (!card) return;
     const id = card.dataset.propertyId;
-    const pill = mapEl.querySelector('.price-pill[data-property-id="' + id + '"]');
+    const pill = findPill(id);
     if (pill) pill.classList.add("highlighted");
   }, true);
 
@@ -298,7 +316,7 @@ if (mapEl && resultsEl) {
     const card = e.target.closest(".property-card[data-property-id]");
     if (!card) return;
     const id = card.dataset.propertyId;
-    const pill = mapEl.querySelector('.price-pill[data-property-id="' + id + '"]');
+    const pill = findPill(id);
     if (pill) pill.classList.remove("highlighted");
   }, true);
 
