@@ -360,6 +360,18 @@ text is saved before optional media work. Historical text has no invented fetch
 date. Page/rate caps still bound collection; a page of known IDs does not end the
 normal scrape because unseen work may follow it.
 
+An observation batch commits portal quotes, price history and alert decisions
+together. After an interruption, check the recorded state before retrying.
+Earlier batches can already be durable. A later result for the same listing
+takes precedence over an earlier copy selected for processing. An updated
+secondary portal quote changes the displayed range. Only a new lower offer
+accepted during live consolidation or a change to the canonical listing can
+change the selected rent during collection.
+
+The reassessment command matches exact outcodes, including homes that have
+only an outcode. For example, `--outcode E8` includes `E8` and `E8 3RH`.
+Use `--all` for every assessed home. Wildcards do not expand the selection.
+
 Collection preflight rejects unknown borough names before constructing scrapers.
 An explicitly empty `HOME_FINDER_SEARCH_AREAS` still disables collection. Outcodes
 are checked for syntax; borough coverage uses approximate outcode sets, not exact

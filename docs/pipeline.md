@@ -12,7 +12,9 @@ see [ingest-pipeline.md](ingest-pipeline.md).
 Start at [`pipeline/flow.py`](../src/home_finder/pipeline/flow.py). Its main body
 shows the execution sequence; resource, accounting, and callback helpers follow
 it. [`main.py`](../src/home_finder/main.py) only parses CLI options and dispatches.
-The web scheduler calls the same workflow.
+The web scheduler calls the same workflow. The
+[collection and delivery review](reviews/2026-12-11-collection-and-delivery.md)
+includes failure cases, local timings and benchmark commands.
 
 | Read next | Responsibility |
 | --- | --- |
@@ -44,14 +46,33 @@ They share the existing owned connection and transaction boundaries. Network
 operations remain outside database ownership. `db/enrichment_recovery.py` holds
 the specific enrichment recovery transition; it is separate from run telemetry.
 
+### Which record owns a price
+
+A source listing owns the quote advertised by that portal. A home owns the
+selected rent, its history and the range shown to the owner. They can differ
+when another portal lists the same home for less.
+
+- `record_search_observations` commits one callback batch at a time. Source
+  receipts, retained text, price revisions, value updates and alert decisions
+  share the transaction. An exception leaves earlier batches available. A
+  repeated ID in the same batch is processed in receipt order.
+- `db/listing_projection.py` rebuilds text and price bounds from all linked
+  listings. A change on a secondary listing updates the range without replacing
+  the selected rent. Missing memberships keep earlier bounds until the source
+  of each quote is known.
+- When live matching links a new platform, a lower price can become the
+  selected rent. The merge, revision, alert decision and retirement of pending
+  rows commit together. Maintenance merges preserve the selected rent.
+  `db/price_changes.py` handles both kinds of revision.
+
 ## Execution sequence
 
 ```mermaid
 flowchart TD
     setup[Acquire run ownership and recover abandoned spend] --> resources[Create run and repair caches]
     resources --> recover[Recover eligible deliveries]
-    recover --> collect[Collect and retain observations]
-    collect --> select[Select by criteria and location; refresh known prices]
+    recover --> collect[Retain observations and refresh known prices]
+    collect --> select[Select by criteria and location]
     select --> admit[Interleave discovery with pending enrichment]
     admit --> enrich[Acquire detail and media evidence]
     enrich --> commute[Assess commutes]
@@ -71,6 +92,11 @@ The diagram shows logical order. Empty preparation takes a short path to initial
 assessment recovery. Initial result handlers persist the assessment and its
 notification decision before invoking an immediate delivery callback. Dry runs
 skip delivery transport and retain pending intents.
+
+A suppressed discovery produces a `notification_suppressed` event with the
+recorded reason. It skips the Telegram call and its pacing delay. An eligible
+alert missing images is deferred. Dispatch still checks the current owner and
+market state before sending.
 
 Detailed acquisition precedes commute measurement because it can supply missing
 coordinates. Matching follows enrichment because images and fuller addresses can
@@ -153,6 +179,13 @@ uses the same reassessment limit and queue implementation. These are property
 admission caps, not HTTP-request or dollar limits; the separate spend policy still
 controls paid operations.
 
+The initial queue alternates the oldest pending home with a new one, starting
+with pending work. Either queue can fill spare places. The database counts all
+eligible rows and loads the selected homes and images from the same snapshot.
+The count includes work beyond the limit so a run still reports the full
+number deferred. Requested reassessments use the same bounded reader.
+Both queues break equal discovery times by listing ID.
+
 The environment prefix is `HOME_FINDER_`. Existing `ENABLE_QUALITY_FILTER`,
 `QUALITY_FILTER_MAX_IMAGES`, and `REQUIRE_FLOORPLAN` keys remain compatible even
 though analysis is not a filter and floorplan admission has documented exceptions.
@@ -179,8 +212,8 @@ them to the existing `pipeline_runs` columns at the persistence boundary.
 | `anchors_updated` | Same | Established anchors refreshed during consolidation |
 | `InitialAssessmentSummary.processed_count` | `analyzed_count` | Handled initial items, including skipped analysis; not provider calls |
 | `callback_deliveries_completed` | `notified_count` | Successful immediate initial-assessment delivery callbacks only |
-| `collection_seconds` | `scraping_seconds` | Collection wall time |
-| `filtering_seconds` | Same | Selection, known-price handling, and loading enrichment recovery |
+| `collection_seconds` | `scraping_seconds` | Collection, receipt persistence and known-price handling |
+| `filtering_seconds` | Same | Selection and loading enrichment recovery |
 | `preparation_seconds` | `enrichment_seconds` | Enrichment admission/persistence, detail acquisition, commute, consolidation, media admission |
 
 `analysis_seconds` covers initial assessment orchestration (including immediate
