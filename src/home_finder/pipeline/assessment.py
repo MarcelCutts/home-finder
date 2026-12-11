@@ -369,12 +369,9 @@ async def run_concurrent_analysis(
             if provider_unavailable.is_set():
                 raise SpendDeferred("provider_unavailable")
             t0 = asyncio.get_running_loop().time()
+            deadline = asyncio.timeout(per_property_timeout)
             try:
-                if per_property_timeout is not None:
-                    result = await asyncio.wait_for(
-                        analyze_fn(merged), timeout=per_property_timeout
-                    )
-                else:
+                async with deadline:
                     result = await analyze_fn(merged)
                 analysis = result.assessment
                 if analysis is not None and analysis.analysis_failure is not None:
@@ -398,6 +395,10 @@ async def run_concurrent_analysis(
                 provider_unavailable.set()
                 raise
             except TimeoutError:
+                # An inner TimeoutError already follows the analyzer's failure
+                # path. Calling on_timeout too would count that attempt twice.
+                if not deadline.expired():
+                    raise
                 elapsed = asyncio.get_running_loop().time() - t0
                 logger.warning(
                     "property_analysis_wall_clock_timeout",

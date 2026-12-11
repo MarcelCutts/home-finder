@@ -215,7 +215,7 @@ async def test_missing_cache_defers_without_attempt_or_delivery_then_recovers(
     assert cache.await_count == 2
 
 
-@pytest.mark.parametrize("failure", ["exception", "incomplete", "timeout"])
+@pytest.mark.parametrize("failure", ["exception", "incomplete", "timeout", "provider_timeout"])
 async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
     storage, settings, boundaries, make_merged_property, make_quality_analysis, failure
 ):
@@ -224,6 +224,8 @@ async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
     await storage.processing.save_pre_analysis_properties([pending], {})
     if failure == "exception":
         quality.analyze_single_merged.side_effect = RuntimeError("fixture failure")
+    elif failure == "provider_timeout":
+        quality.analyze_single_merged.side_effect = TimeoutError("inner timeout")
     elif failure == "incomplete":
         qa = make_quality_analysis().model_copy(update={"overall_rating": None})
         quality.analyze_single_merged.side_effect = lambda m, **kw: (m, qa)
@@ -236,8 +238,10 @@ async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
 
         quality.analyze_single_merged.side_effect = wait
 
-    for _ in range(4):
+    for expected_attempts in (1, 2, 3, 3):
         await _run_pipeline_with_storage(settings, storage)
+        detail = await storage.web.get_property_detail(pending.unique_id)
+        assert detail["analysis_attempts"] == expected_attempts
     assert quality.analyze_single_merged.await_count == 3
     assert not await storage.processing.get_pending_analysis_properties()
     assert (
