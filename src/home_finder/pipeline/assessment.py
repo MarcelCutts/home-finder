@@ -77,7 +77,7 @@ async def process_initial_assessments(
 
     Properties are saved to DB *before* analysis starts (with notification_status
     'pending_analysis'). If the process crashes mid-analysis, the next run picks
-    them up via get_pending_analysis_properties().
+    them up from the pending assessment queue.
 
     Args:
         batch: Candidates prepared for initial assessment.
@@ -118,11 +118,14 @@ async def process_initial_assessments(
     if reset_count:
         logger.info("reset_failed_analyses_for_retry", count=reset_count)
 
-    # Load pending initial assessments from interrupted or deferred work.
-    pending_from_prev = await storage.processing.get_pending_analysis_properties(
-        exclude_ids=proposed_ids
+    # Recovery takes the first of each pair, plus any slots discovery cannot fill.
+    # Count the whole queue for reporting, but hydrate only homes we can admit.
+    max_per_run = settings.max_initial_analyses_per_run
+    retry_limit = max((max_per_run + 1) // 2, max_per_run - len(accepted_candidates))
+    pending = await storage.processing.pending_analysis_batch(
+        exclude_ids=proposed_ids, limit=retry_limit
     )
-    retried = list(pending_from_prev)
+    retried = pending.properties
     if retried:
         logger.info("retrying_pending_analysis_from_previous_run", count=len(retried))
 
@@ -135,15 +138,15 @@ async def process_initial_assessments(
         if item is not None
     ]
 
-    max_per_run = settings.max_initial_analyses_per_run
-    if len(all_to_analyze) > max_per_run:
+    total = pending.total + len(accepted_candidates)
+    if total > max_per_run:
         logger.warning(
             "analysis_budget_cap_applied",
-            total=len(all_to_analyze),
+            total=total,
             cap=max_per_run,
-            deferred=len(all_to_analyze) - max_per_run,
+            deferred=total - max_per_run,
         )
-        summary.deferred += len(all_to_analyze) - max_per_run
+        summary.deferred += total - max_per_run
         all_to_analyze = all_to_analyze[:max_per_run]
 
     if not all_to_analyze:

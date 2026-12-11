@@ -142,7 +142,7 @@ class TestLoadAnchors:
         await conn.commit()
 
         row = await _properties_row(storage, anchor.unique_id)
-        loaded = await row_to_merged_property(row, load_images=False)
+        loaded = row_to_merged_property(row)
         assert [s.value for s in loaded.sources] == ["openrent", "zoopla"]
 
     async def test_homes_awaiting_enrichment_are_not_anchors(

@@ -11,9 +11,9 @@ import aiosqlite
 from pydantic import ValidationError
 
 from home_finder.data.location_mappings import resolve_area_outcodes
+from home_finder.db.image_ops import load_property_images
 from home_finder.db.listing_text import text_from_property_row
 from home_finder.db.row_mappers import (
-    ImageReader,
     PropertyDetailItem,
     PropertyListItem,
     parse_json_fields,
@@ -364,10 +364,8 @@ class WebQueryService:
     def __init__(
         self,
         read_connection: Callable[[], AbstractAsyncContextManager[aiosqlite.Connection]],
-        get_property_images: ImageReader,
     ) -> None:
         self._read_connection = read_connection
-        self._get_property_images = get_property_images
 
     async def get_filter_count(
         self,
@@ -536,7 +534,7 @@ class WebQueryService:
             prop_dict["listing_evidence"] = text_from_property_row(row)
 
             # Get images
-            images = await self._get_property_images(unique_id, _conn=conn)
+            images = await load_property_images(conn, unique_id)
             prop_dict["gallery_images"] = [img for img in images if img.image_type == "gallery"]
             prop_dict["floorplan_images"] = [img for img in images if img.image_type == "floorplan"]
 

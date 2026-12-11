@@ -385,24 +385,35 @@ async def test_failed_reanalysis_keeps_request_and_previous_analysis(
     ]
 
 
+@pytest.mark.parametrize(
+    ("retry_count", "fresh_count", "cap", "selected"),
+    [
+        (3, 3, 2, "rf"),
+        (4, 4, 5, "rfrfr"),
+        (1, 5, 5, "rffff"),
+        (5, 1, 5, "rfrrr"),
+        (2, 1, 5, "rfr"),
+        (3, 1, 1, "r"),
+    ],
+)
 async def test_retries_and_fresh_discovery_share_initial_analysis_slots(
-    storage, settings, boundaries, make_merged_property
+    storage, settings, boundaries, make_merged_property, retry_count, fresh_count, cap, selected
 ):
-    settings.max_initial_analyses_per_run = 2
+    settings.max_initial_analyses_per_run = cap
+    settings.quality_concurrency = 1
     _, quality, _ = boundaries
-    retries = [make_merged_property() for _ in range(3)]
-    fresh = [make_merged_property() for _ in range(3)]
+    retries = [make_merged_property() for _ in range(retry_count)]
+    fresh = [make_merged_property() for _ in range(fresh_count)]
     await storage.processing.save_pre_analysis_properties(retries, {})
     assessment = await process_initial_assessments(
         CandidateBatch(candidates=fresh), settings, storage, AsyncMock()
     )
-    processed, _ = assessment.processed_count, assessment.token_usage
-    assert processed == 2
-    assert {c.args[0].unique_id for c in quality.analyze_single_merged.await_args_list} == {
-        retries[0].unique_id,
-        fresh[0].unique_id,
-    }
-    assert len(await storage.processing.get_pending_analysis_properties()) == 4
+    queues = {"r": iter(retries), "f": iter(fresh)}
+    expected = [next(queues[kind]).unique_id for kind in selected]
+    assert [c.args[0].unique_id for c in quality.analyze_single_merged.await_args_list] == expected
+    assert assessment.processed_count == len(selected)
+    assert assessment.deferred == retry_count + fresh_count - len(selected)
+    assert len(await storage.processing.get_pending_analysis_properties()) == assessment.deferred
 
 
 async def test_missing_notification_images_are_not_marked_sent(storage, make_merged_property):

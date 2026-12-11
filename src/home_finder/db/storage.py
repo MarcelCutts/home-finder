@@ -9,7 +9,6 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
@@ -21,7 +20,11 @@ from home_finder.db.delivery import (
     suppress_stopped_deliveries,
 )
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
-from home_finder.db.image_ops import upsert_property_images
+from home_finder.db.image_ops import (
+    load_images_by_property,
+    load_property_images,
+    upsert_property_images,
+)
 from home_finder.db.listing_text import (
     apply_source_texts,
     persist_merged_text,
@@ -122,10 +125,9 @@ class PropertyStorage:
         self._writing = False
         self._connection_failed = False
         self._ensure_directory()
-        self._web = WebQueryService(self._read_connection, self.get_property_images)
+        self._web = WebQueryService(self._read_connection)
         self._processing = ProcessingRepository(
             self._read_connection,
-            self.get_property_images,
             self.save_quality_analysis,
             self._transaction,
         )
@@ -679,11 +681,12 @@ class PropertyStorage:
                 for sl in await sl_cursor.fetchall():
                     sl_by_merged.setdefault(sl["merged_id"], []).append(sl)
 
+            images = await load_images_by_property(conn, unique_ids)
             results = [
-                await row_to_merged_property(
+                row_to_merged_property(
                     row,
                     source_listings=sl_by_merged.get(row["unique_id"]),
-                    get_property_images=partial(self.get_property_images, _conn=conn),
+                    images=images.get(row["unique_id"], ()),
                 )
                 for row in rows
             ]
@@ -975,37 +978,9 @@ class PropertyStorage:
     async def get_property_images(
         self, unique_id: str, *, _conn: aiosqlite.Connection | None = None
     ) -> list[PropertyImage]:
-        """Get all images for a property.
-
-        Args:
-            unique_id: Property unique ID.
-
-        Returns:
-            List of property images.
-        """
+        """Read images from an existing database scope or a new snapshot."""
         async with self._read_connection(conn=_conn) as conn:
-            cursor = await conn.execute(
-                """
-                SELECT source, url, image_type, floorplan_origin
-                FROM property_images
-                WHERE property_unique_id = ?
-                ORDER BY image_type, id
-            """,
-                (unique_id,),
-            )
-            rows = await cursor.fetchall()
-
-            images = []
-            for row in rows:
-                images.append(
-                    PropertyImage(
-                        source=PropertySource(row["source"]),
-                        url=row["url"],
-                        image_type=row["image_type"],
-                        floorplan_origin=row["floorplan_origin"],
-                    )
-                )
-            return images
+            return await load_property_images(conn, unique_id)
 
     async def get_merged_cache_memberships(
         self, property_ids: list[str] | None = None
@@ -1040,40 +1015,9 @@ class PropertyStorage:
     async def get_property_images_and_row(
         self, unique_id: str
     ) -> tuple[list[PropertyImage], Property | None, dict[PropertySource, ListingTextEvidence]]:
-        """Load property images and the property row in a single call.
-
-        Combines get_property_images() and row_to_property() to avoid two
-        separate round-trips when both are needed (e.g. cache loading).
-
-        Args:
-            unique_id: Property unique ID.
-
-        Returns:
-            Tuple of (images, property_or_none, source_text).
-        """
+        """Read the images, property and source text from the same database snapshot."""
         async with self._read_connection() as conn:
-            # Images
-            img_cursor = await conn.execute(
-                """
-                SELECT source, url, image_type, floorplan_origin
-                FROM property_images
-                WHERE property_unique_id = ?
-                ORDER BY image_type, id
-                """,
-                (unique_id,),
-            )
-            img_rows = await img_cursor.fetchall()
-            images = [
-                PropertyImage(
-                    source=PropertySource(r["source"]),
-                    url=r["url"],
-                    image_type=r["image_type"],
-                    floorplan_origin=r["floorplan_origin"],
-                )
-                for r in img_rows
-            ]
-
-            # Property row
+            images = await load_property_images(conn, unique_id)
             prop_cursor = await conn.execute(
                 "SELECT * FROM properties WHERE unique_id = ?",
                 (unique_id,),

@@ -9,13 +9,14 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from home_finder.db.image_ops import load_property_images
 from home_finder.db.row_mappers import row_to_merged_property
 from home_finder.filters.notification_policy import (
     select_discovery,
     select_price_drop,
     stopped_reason,
 )
-from home_finder.models import PropertyImage, PropertyQualityAnalysis
+from home_finder.models import PropertyQualityAnalysis
 from home_finder.models.delivery import DeliveryPlan, DiscoverySnapshot, UnfinishedDeliveryState
 from home_finder.models.notifications import TRACKED_USER_STATUSES, NotificationPolicy
 
@@ -68,15 +69,7 @@ async def discovery_snapshot(conn: aiosqlite.Connection, uid: str) -> str:
     if row is None:
         raise DeliveryStateError("Missing property")
 
-    async def images(property_id: str) -> list[PropertyImage]:
-        async with conn.execute(
-            """SELECT source,url,image_type,floorplan_origin FROM property_images
-               WHERE property_unique_id=? ORDER BY image_type,id""",
-            (property_id,),
-        ) as cur:
-            return [PropertyImage.model_validate(dict(r)) for r in await cur.fetchall()]
-
-    merged = await row_to_merged_property(row, get_property_images=images)
+    merged = row_to_merged_property(row, images=await load_property_images(conn, uid))
     async with conn.execute(
         "SELECT analysis_json FROM quality_analyses WHERE property_unique_id=?", (uid,)
     ) as cur:

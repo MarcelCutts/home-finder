@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
 from typing import Any, Literal
 
 import aiosqlite
 
 from home_finder.db.delivery import enqueue_discovery
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
-from home_finder.db.image_ops import upsert_property_images
+from home_finder.db.image_ops import load_images_by_property, upsert_property_images
 from home_finder.db.listing_text import persist_merged_text
 from home_finder.db.merge_safety import MergeBlockedError, ensure_canonical_source_owner
 from home_finder.db.row_mappers import (
-    ImageReader,
     build_merged_insert_columns,
     row_to_merged_property,
 )
@@ -62,18 +61,24 @@ class PersistenceResult:
     refused: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class AssessmentBatch:
+    """Selected homes and eligible count from one consistent read."""
+
+    properties: list[MergedProperty]
+    total: int
+
+
 class ProcessingRepository:
     """Persist prepared evidence and transition enrichment/assessment work."""
 
     def __init__(
         self,
         read_connection: Callable[[], AbstractAsyncContextManager[aiosqlite.Connection]],
-        get_property_images: ImageReader,
         save_quality_analysis: Callable[..., Coroutine[Any, Any, None]],
         transaction: Callable[[], AbstractAsyncContextManager[aiosqlite.Connection]],
     ) -> None:
         self._read_connection = read_connection
-        self._get_property_images = get_property_images
         self._save_quality_analysis = save_quality_analysis
         self._transaction = transaction
 
@@ -240,7 +245,7 @@ class ProcessingRepository:
             )
             rows = await cursor.fetchall()
 
-            results = [await row_to_merged_property(row, load_images=False) for row in rows]
+            results = [row_to_merged_property(row) for row in rows]
 
             logger.info("loaded_unenriched_properties", count=len(results))
             return results
@@ -416,57 +421,55 @@ class ProcessingRepository:
                 images.append(merged.floorplan)
             await upsert_property_images(conn, prop.unique_id, images)
 
-    async def get_pending_analysis_properties(
-        self,
-        *,
-        exclude_ids: set[str] | None = None,
-    ) -> list[MergedProperty]:
-        """Load pending initial assessments, including crash recovery and normal deferral.
-
-        Args:
-            exclude_ids: Property IDs to exclude (e.g. current batch just saved).
-
-        Returns:
-            List of MergedProperty objects with notification_status='pending_analysis'.
-        """
+    async def _assessment_batch(
+        self, selection: str, params: list[str], limit: int | None
+    ) -> AssessmentBatch:
+        """Count eligible work, then load only the rows and images this run can use."""
+        if limit is not None and limit < 0:
+            raise ValueError("Assessment limit must be nonnegative")
         async with self._read_connection() as conn:
-            query = """
-                SELECT * FROM properties
-                WHERE notification_status = ?
-                  AND COALESCE(analysis_attempts, 0) < 3
-                  AND analysis_exhausted_reason IS NULL
-                ORDER BY first_seen ASC
-            """
-            params: list[Any] = [NotificationStatus.PENDING_ANALYSIS.value]
+            total = None
+            if limit is not None:
+                async with conn.execute(f"SELECT COUNT(*) {selection}", params) as cursor:
+                    count = await cursor.fetchone()
+                    assert count is not None
+                    total = count[0]
+                if not total or not limit:
+                    return AssessmentBatch([], total)
 
-            if exclude_ids:
-                placeholders = ",".join("?" * len(exclude_ids))
-                query = f"""
-                    SELECT * FROM properties
-                    WHERE notification_status = ?
-                      AND COALESCE(analysis_attempts, 0) < 3
-                      AND analysis_exhausted_reason IS NULL
-                      AND unique_id NOT IN ({placeholders})
-                    ORDER BY first_seen ASC
-                """
-                params.extend(exclude_ids)
-
-            cursor = await conn.execute(query, params)
-            rows = await cursor.fetchall()
-
-            results = [
-                await row_to_merged_property(
-                    row, get_property_images=partial(self._get_property_images, _conn=conn)
-                )
-                for row in rows
+            async with conn.execute(
+                f"SELECT p.* {selection} ORDER BY p.first_seen, p.unique_id LIMIT ?",
+                [*params, limit if limit is not None else -1],
+            ) as cursor:
+                rows = await cursor.fetchall()
+            images = await load_images_by_property(conn, (row["unique_id"] for row in rows))
+            properties = [
+                row_to_merged_property(row, images=images.get(row["unique_id"], ())) for row in rows
             ]
+            return AssessmentBatch(properties, len(properties) if total is None else total)
 
-            if results:
-                logger.info(
-                    "loaded_pending_analysis_retries_from_db",
-                    count=len(results),
-                )
-            return results
+    async def pending_analysis_batch(
+        self, *, limit: int | None = None, exclude_ids: set[str] | None = None
+    ) -> AssessmentBatch:
+        """Recover pending assessments, excluding this run's proposals before counting."""
+        selection = """
+            FROM properties p
+            WHERE p.notification_status = ?
+              AND COALESCE(p.analysis_attempts, 0) < 3
+              AND p.analysis_exhausted_reason IS NULL
+        """
+        params = [NotificationStatus.PENDING_ANALYSIS.value]
+        if exclude_ids:
+            # Bind one JSON array so even a large discovery run uses one SQL parameter.
+            selection += " AND p.unique_id NOT IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(exclude_ids)))
+        return await self._assessment_batch(selection, params, limit)
+
+    async def get_pending_analysis_properties(
+        self, *, exclude_ids: set[str] | None = None
+    ) -> list[MergedProperty]:
+        """Read all pending initial assessments without a run allowance."""
+        return (await self.pending_analysis_batch(exclude_ids=exclude_ids)).properties
 
     async def record_analysis_failure(self, unique_id: str) -> bool:
         """Bound failed initial-analysis retries without making delivery eligible."""
@@ -746,54 +749,25 @@ class ProcessingRepository:
         )
         return count
 
-    async def get_reanalysis_queue(self, *, outcode: str | None = None) -> list[MergedProperty]:
-        """Load properties flagged for re-analysis.
-
-        Reconstructs MergedProperty objects from DB rows, same pattern
-        as get_pending_analysis_properties().
-
-        Args:
-            outcode: Optional outcode filter (prefix match).
-
-        Returns:
-            List of MergedProperty objects needing re-analysis.
+    async def reanalysis_batch(
+        self, *, limit: int | None = None, outcode: str | None = None
+    ) -> AssessmentBatch:
+        """Load requested reassessments in original discovery order."""
+        selection = """
+            FROM properties p
+            JOIN quality_analyses q ON p.unique_id = q.property_unique_id
+            WHERE q.reanalysis_requested_at IS NOT NULL
+              AND p.analysis_exhausted_reason IS NULL
         """
-        async with self._read_connection() as conn:
-            if outcode:
-                query = """
-                    SELECT p.* FROM properties p
-                    JOIN quality_analyses q ON p.unique_id = q.property_unique_id
-                    WHERE q.reanalysis_requested_at IS NOT NULL
-                      AND p.analysis_exhausted_reason IS NULL
-                      AND UPPER(p.postcode) LIKE ?
-                    ORDER BY p.first_seen ASC
-                """
-                params: list[str] = [f"{outcode.upper()} %"]
-                cursor = await conn.execute(query, params)
-            else:
-                cursor = await conn.execute("""
-                    SELECT p.* FROM properties p
-                    JOIN quality_analyses q ON p.unique_id = q.property_unique_id
-                    WHERE q.reanalysis_requested_at IS NOT NULL
-                      AND p.analysis_exhausted_reason IS NULL
-                    ORDER BY p.first_seen ASC
-                """)
+        params = []
+        if outcode:
+            selection += " AND UPPER(p.postcode) LIKE ?"
+            params.append(f"{outcode.upper()} %")
+        return await self._assessment_batch(selection, params, limit)
 
-            rows = await cursor.fetchall()
-
-            results = [
-                await row_to_merged_property(
-                    row, get_property_images=partial(self._get_property_images, _conn=conn)
-                )
-                for row in rows
-            ]
-
-            logger.info("loaded_reanalysis_queue", count=len(results))
-            return results
-
-    # ------------------------------------------------------------------
-    # Re-analysis support
-    # ------------------------------------------------------------------
+    async def get_reanalysis_queue(self, *, outcode: str | None = None) -> list[MergedProperty]:
+        """Read all requested reassessments without a run allowance."""
+        return (await self.reanalysis_batch(outcode=outcode)).properties
 
     async def complete_reanalysis(
         self,
