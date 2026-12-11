@@ -35,31 +35,55 @@ logger = get_logger(__name__)
 
 # A fallback analysis has no overall rating. It must never acquire a fit score
 # merely because the scoring formula supplies defaults for missing observations.
-# The score already gates eligibility at write time. A damaged row can still
-# retain a stale score. SQLite's lazy CASE keeps JSON readers off invalid input.
-_ASSESSED_SQL = """(CASE
+# A damaged row can retain its score after losing the required observations.
+# Legacy sections may be JSON strings. Card readers validate the full model.
+_REQUIRED_OBSERVATIONS_SQL = " AND ".join(
+    f"""(CASE json_type(q.analysis_json, '$.{name}')
+        WHEN 'object' THEN 1
+        WHEN 'text' THEN json_valid(json_extract(q.analysis_json, '$.{name}'))
+        ELSE 0 END)"""
+    for name in ("kitchen", "condition", "light_space", "space")
+)
+# SQLite's lazy CASE keeps JSON readers off invalid input.
+_ASSESSED_SQL = f"""(CASE
     WHEN q.fit_score IS NOT NULL AND q.overall_rating BETWEEN 1 AND 5
          AND json_valid(q.analysis_json) THEN
         json_type(q.analysis_json, '$.overall_rating') IS 'integer'
         AND json_extract(q.analysis_json, '$.overall_rating') = q.overall_rating
         AND json_extract(q.analysis_json, '$.analysis_failure') IS NULL
+        AND json_type(q.analysis_json, '$.summary') IS 'text'
+        AND {_REQUIRED_OBSERVATIONS_SQL}
     ELSE 0 END)"""
+
+
+def _assessment_field(path: str) -> str:
+    """Read a fixed section.field path from a current or stringified section.
+
+    Callers guard the outer document with _ASSESSED_SQL. Only the legacy
+    path needs a second parse. Keep all user-supplied filter values bound.
+    """
+    section, field = path.split(".")
+    nested = f"json_extract(q.analysis_json, '$.{section}')"
+    return f"""(CASE WHEN json_type(q.analysis_json, '$.{section}') = 'text'
+        THEN CASE WHEN json_valid({nested}) THEN json_extract({nested}, '$.{field}') END
+        ELSE json_extract(q.analysis_json, '$.{path}') END)"""
+
 
 # Cards and fit scoring prefer the quality-adjusted value until a price change
 # clears it, at which point only the unverified research comparison remains.
-_VALUE_RATING_SQL = """COALESCE(
-    NULLIF(json_extract(q.analysis_json, '$.value.quality_adjusted_rating'), ''),
-    json_extract(q.analysis_json, '$.value.rating'))"""
+_VALUE_RATING_SQL = f"""COALESCE(
+    NULLIF({_assessment_field("value.quality_adjusted_rating")}, ''),
+    {_assessment_field("value.rating")})"""
 
 # Old denormalized zeros mean all type flags were false, which also represented
-# unknown. Derive filters from retained evidence; never relabel historical JSON.
+# unknown. Derive filters from retained evidence without relabelling historical JSON.
 _OUTDOOR_POSITIVE_SQL = " OR ".join(
-    f"json_extract(q.analysis_json, '$.outdoor_space.{name}') = 1" for name in OUTDOOR_SPACE_FLAGS
+    f"{_assessment_field('outdoor_space.' + name)} = 1" for name in OUTDOOR_SPACE_FLAGS
 )
 _OUTDOOR_AVAILABILITY_SQL = f"""(CASE
     WHEN {_OUTDOOR_POSITIVE_SQL}
-        OR json_extract(q.analysis_json, '$.outdoor_space.availability') = 'yes' THEN 'yes'
-    WHEN json_extract(q.analysis_json, '$.outdoor_space.availability') = 'no' THEN 'no'
+        OR {_assessment_field("outdoor_space.availability")} = 'yes' THEN 'yes'
+    WHEN {_assessment_field("outdoor_space.availability")} = 'no' THEN 'no'
     ELSE 'unknown' END)"""
 
 _CARD_COLUMNS = f"""
@@ -281,7 +305,7 @@ def build_filter_clauses(
             "COALESCE("
             "    p.floor_area_sqm,"
             f"    CASE WHEN {_ASSESSED_SQL} THEN "
-            "        CAST(json_extract(q.analysis_json, '$.space.total_area_sqm') AS REAL) END"
+            f"        CAST({_assessment_field('space.total_area_sqm')} AS REAL) END"
             ") >= ?"
         )
         params.append(filters.min_floor_area_sqm)
@@ -290,20 +314,20 @@ def build_filter_clauses(
     # predicate cannot guarantee which expression SQLite evaluates first.
     assessment_clauses: list[str] = []
     for value, path in (
-        (filters.property_type, "$.listing_extraction.property_type"),
-        (filters.natural_light, "$.light_space.natural_light"),
-        (filters.pets, "$.listing_extraction.pets_allowed"),
-        (filters.hob_type, "$.kitchen.hob_type"),
-        (filters.floor_level, "$.light_space.floor_level"),
-        (filters.building_construction, "$.flooring_noise.building_construction"),
-        (filters.office_separation, "$.bedroom.office_separation"),
-        (filters.hosting_layout, "$.space.hosting_layout"),
-        (filters.hosting_noise_risk, "$.flooring_noise.hosting_noise_risk"),
-        (filters.broadband_type, "$.listing_extraction.broadband_type"),
+        (filters.property_type, "listing_extraction.property_type"),
+        (filters.natural_light, "light_space.natural_light"),
+        (filters.pets, "listing_extraction.pets_allowed"),
+        (filters.hob_type, "kitchen.hob_type"),
+        (filters.floor_level, "light_space.floor_level"),
+        (filters.building_construction, "flooring_noise.building_construction"),
+        (filters.office_separation, "bedroom.office_separation"),
+        (filters.hosting_layout, "space.hosting_layout"),
+        (filters.hosting_noise_risk, "flooring_noise.hosting_noise_risk"),
+        (filters.broadband_type, "listing_extraction.broadband_type"),
     ):
         if value is not None:
-            assessment_clauses.append("json_extract(q.analysis_json, ?) = ?")
-            params.extend([path, value])
+            assessment_clauses.append(f"{_assessment_field(path)} = ?")
+            params.append(value)
     if filters.outdoor_space:
         assessment_clauses.append(f"{_OUTDOOR_AVAILABILITY_SQL} = ?")
         params.append(filters.outdoor_space)
@@ -312,7 +336,7 @@ def build_filter_clauses(
         params.append(filters.value_rating)
     if filters.min_living_room_sqm is not None:
         assessment_clauses.append(
-            "CAST(json_extract(q.analysis_json, '$.space.living_room_sqm') AS REAL) >= ?"
+            f"CAST({_assessment_field('space.living_room_sqm')} AS REAL) >= ?"
         )
         params.append(filters.min_living_room_sqm)
     if filters.tags:

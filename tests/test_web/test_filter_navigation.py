@@ -100,7 +100,14 @@ async def test_value_filter_and_markers_follow_the_card_rating(
 
 @pytest.mark.parametrize(
     ("broken", "cached_score"),
-    [("{", None), ("{", 99), ("[]", 99), ("null", 99), ('{"overall_rating":"4"}', 99)],
+    [
+        ("{", None),
+        ("{", 99),
+        ("[]", 99),
+        ("null", 99),
+        ('{"overall_rating":"4"}', 99),
+        ('{"overall_rating":4,"summary":"Missing the observations"}', 99),
+    ],
 )
 async def test_damaged_analysis_only_hides_that_homes_assessment(
     storage, client, make_merged_property, make_quality_analysis, broken, cached_score
@@ -150,11 +157,16 @@ async def test_card_and_detail_decode_historical_stringified_sections(
     storage, client, make_merged_property, make_quality_analysis
 ):
     home = make_merged_property()
-    analysis = make_quality_analysis(space={"total_area_sqm": 65})
+    analysis = make_quality_analysis(
+        space={"total_area_sqm": 65, "living_room_sqm": 21},
+        value={"rating": "good", "quality_adjusted_rating": "poor"},
+        kitchen={"hob_type": "gas"},
+    )
     await storage.save_merged_property(home)
     await storage.save_quality_analysis(home.unique_id, analysis)
     historical = analysis.model_dump(mode="json")
-    historical["space"] = json.dumps(historical["space"])
+    for section in ("space", "value", "kitchen"):
+        historical[section] = json.dumps(historical[section])
     async with storage._transaction() as conn:
         await conn.execute("UPDATE quality_analyses SET analysis_json=?", (json.dumps(historical),))
 
@@ -163,7 +175,19 @@ async def test_card_and_detail_decode_historical_stringified_sections(
     assert card["quality_analysis"] == detail["quality_analysis"]
     assert card["floor_area_sqm"] == 65
     assert card["floor_area_source"] == "estimated"
+    filters = PropertyFilter(
+        min_floor_area_sqm=60, min_living_room_sqm=20, value_rating="poor", hob_type="gas"
+    )
+    assert await storage.web.get_filter_count(filters) == 1
+    (marker,) = await storage.web.get_map_markers(filters)
+    assert marker["value_rating"] == card["value_rating"] == "poor"
     assert client.get("/").status_code == 200
+
+    await storage.detect_and_record_price_change(home.unique_id, 1600)
+    refreshed = await storage.get_quality_analysis(home.unique_id)
+    assert refreshed.value.quality_adjusted_rating is None
+    assert refreshed.space == analysis.space
+    assert refreshed.kitchen == analysis.kitchen
 
 
 @pytest.mark.parametrize(

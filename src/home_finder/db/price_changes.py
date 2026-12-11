@@ -128,6 +128,12 @@ async def _refresh_value(conn: aiosqlite.Connection, uid: str, price: int) -> No
 
     try:
         analysis = json.loads(row["analysis_json"])
+        # Some historical assessments stored sections as nested JSON strings.
+        # Refresh only the price-dependent section and keep all other evidence.
+        if isinstance(analysis, dict) and isinstance(analysis.get("value"), str):
+            section = json.loads(analysis["value"])
+            if isinstance(section, dict):
+                analysis["value"] = section
     except (json.JSONDecodeError, TypeError):
         analysis = None
     if not isinstance(analysis, dict) or not isinstance(analysis.get("value"), dict | None):

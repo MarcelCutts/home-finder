@@ -319,7 +319,7 @@ class TestGetPriceHistory:
         assert card["price_pcm"] == 1900
         assert await storage.deliveries.pending() == []
 
-    @pytest.mark.parametrize("damaged", ["{", "[]", '{"value":"invalid"}'])
+    @pytest.mark.parametrize("damaged", ["{", "[]", '{"value":"invalid"}', '{"value":"null"}'])
     async def test_unreadable_old_assessment_cannot_lose_a_price_change(
         self, storage, merged_a, damaged
     ):
