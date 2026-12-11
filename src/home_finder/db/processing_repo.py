@@ -21,7 +21,7 @@ from home_finder.db.row_mappers import (
     build_merged_insert_columns,
     row_to_merged_property,
 )
-from home_finder.db.source_listing_ops import link_source_listings_by_url
+from home_finder.db.source_listing_ops import link_canonical_listing, link_source_listings_by_url
 from home_finder.logging import get_logger
 from home_finder.models import (
     MergedProperty,
@@ -146,41 +146,7 @@ class ProcessingRepository:
                 values,
             )
 
-            # Keep source_listings in sync
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    last_seen = excluded.last_seen,
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
-
+            await link_canonical_listing(conn, prop)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(
                 conn, prop.unique_id, merged.source_urls, absorb_pending=True
@@ -246,41 +212,8 @@ class ProcessingRepository:
             """,
                 [*values, int(attempted)],
             )
-            # Keep source_listings in sync
             prop = merged.canonical
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    last_seen = excluded.last_seen,
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
+            await link_canonical_listing(conn, prop)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(conn, prop.unique_id, merged.source_urls)
             await persist_merged_text(conn, merged)
@@ -470,46 +403,7 @@ class ProcessingRepository:
                 values,
             )
 
-            # Keep source_listings in sync
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    price_pcm = excluded.price_pcm,
-                    title = excluded.title,
-                    last_seen = excluded.last_seen,
-                    latitude = COALESCE(excluded.latitude, latitude),
-                    longitude = COALESCE(excluded.longitude, longitude),
-                    postcode = COALESCE(excluded.postcode, postcode),
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
-
+            await link_canonical_listing(conn, prop, refresh_details=True)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(
                 conn, prop.unique_id, merged.source_urls, absorb_pending=True

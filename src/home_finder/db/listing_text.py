@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import aiosqlite
 
+from home_finder.db.batches import id_batches
 from home_finder.models import ListingTextEvidence, MergedProperty, PropertySource
 from home_finder.models.listing_text import merge_listing_text
 
@@ -46,43 +47,52 @@ def text_from_source_row(row: aiosqlite.Row) -> ListingTextEvidence:
     return merge_listing_text(evidence, ListingTextEvidence(description=row["description"]))
 
 
-async def apply_source_text(
-    conn: aiosqlite.Connection, unique_id: str, incoming: ListingTextEvidence
-) -> str | None:
-    """Update a known provider row; return its existing canonical link."""
-    cursor = await conn.execute(
-        "SELECT description, text_json, merged_id FROM source_listings WHERE unique_id = ?",
-        (unique_id,),
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return None
-    result = merge_listing_text(text_from_source_row(row), incoming)
-    await conn.execute(
-        "UPDATE source_listings SET description = ?, text_json = ? WHERE unique_id = ?",
-        (result.description, result.model_dump_json(), unique_id),
-    )
-    return row["merged_id"]  # type: ignore[no-any-return]
+async def apply_source_texts(
+    conn: aiosqlite.Connection, observations: Iterable[tuple[str, ListingTextEvidence]]
+) -> set[str]:
+    """Merge receipts in arrival order and return the affected canonical IDs."""
+    by_id: dict[str, list[ListingTextEvidence]] = {}
+    for uid, incoming in observations:
+        by_id.setdefault(uid, []).append(incoming)
+
+    linked: set[str] = set()
+    for placeholders, batch in id_batches(by_id):
+        async with conn.execute(
+            f"""SELECT unique_id, description, text_json, merged_id FROM source_listings
+                WHERE unique_id IN ({placeholders})""",
+            batch,
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        updates = []
+        for row in rows:
+            uid = row["unique_id"]
+            result = text_from_source_row(row)
+            for evidence in by_id[uid]:
+                result = merge_listing_text(result, evidence)
+            encoded = result.model_dump_json()
+            if encoded != row["text_json"] or result.description != row["description"]:
+                updates.append((result.description, encoded, uid))
+            if row["merged_id"]:
+                linked.add(row["merged_id"])
+        if updates:
+            await conn.executemany(
+                "UPDATE source_listings SET description = ?, text_json = ? WHERE unique_id = ?",
+                updates,
+            )
+    return linked
 
 
-async def refresh_merged_text(
-    conn: aiosqlite.Connection,
-    unique_id: str,
-    incoming: dict[PropertySource, ListingTextEvidence] | None = None,
-) -> None:
-    """Refresh text projections without erasing richer or explicitly cleared fields."""
-    cursor = await conn.execute("SELECT * FROM properties WHERE unique_id = ?", (unique_id,))
-    row = await cursor.fetchone()
-    if row is None:
-        return
+def _project_text(
+    row: aiosqlite.Row,
+    sources: list[aiosqlite.Row],
+    incoming: dict[PropertySource, ListingTextEvidence] | None,
+) -> tuple[str | None, str | None, str, str]:
+    """Keep richer evidence and explicit corrections when rebuilding a home."""
     result = text_from_property_row(row)
     for source, evidence in (incoming or {}).items():
         result[source] = merge_listing_text(result.get(source, ListingTextEvidence()), evidence)
-    cursor = await conn.execute(
-        "SELECT * FROM source_listings WHERE merged_id = ? ORDER BY last_seen, unique_id",
-        (unique_id,),
-    )
-    for source_row in await cursor.fetchall():
+    for source_row in sources:
         source = PropertySource(source_row["source"])
         result[source] = merge_listing_text(
             result.get(source, ListingTextEvidence()), text_from_source_row(source_row)
@@ -93,19 +103,58 @@ async def refresh_merged_text(
         if value.description is not None
     }
     canonical = result.get(PropertySource(row["source"]), ListingTextEvidence())
-    await conn.execute(
-        "UPDATE properties SET description = ?, descriptions_json = ?, source_text_json = ? "
-        "WHERE unique_id = ?",
-        (
-            canonical.description if canonical.description is not None else row["description"],
-            json.dumps(descriptions, ensure_ascii=False) if descriptions else None,
-            json.dumps(
-                {source.value: value.model_dump(mode="json") for source, value in result.items()},
-                ensure_ascii=False,
-            ),
-            unique_id,
+    return (
+        canonical.description if canonical.description is not None else row["description"],
+        json.dumps(descriptions, ensure_ascii=False) if descriptions else None,
+        json.dumps(
+            {source.value: value.model_dump(mode="json") for source, value in result.items()},
+            ensure_ascii=False,
         ),
+        row["unique_id"],
     )
+
+
+async def refresh_merged_texts(
+    conn: aiosqlite.Connection,
+    unique_ids: Iterable[str],
+    *,
+    incoming: Mapping[str, dict[PropertySource, ListingTextEvidence]] | None = None,
+) -> None:
+    """Rebuild affected projections from the full membership, including unobserved sources."""
+    for placeholders, batch in id_batches(unique_ids):
+        async with conn.execute(
+            f"""SELECT unique_id, source, description, descriptions_json, source_text_json
+                FROM properties WHERE unique_id IN ({placeholders})""",
+            batch,
+        ) as cursor:
+            homes = await cursor.fetchall()
+        async with conn.execute(
+            f"""SELECT merged_id, source, description, text_json FROM source_listings
+                WHERE merged_id IN ({placeholders}) ORDER BY merged_id, last_seen, unique_id""",
+            batch,
+        ) as cursor:
+            sources: dict[str, list[aiosqlite.Row]] = {}
+            for row in await cursor.fetchall():
+                sources.setdefault(row["merged_id"], []).append(row)
+        updates = []
+        for home in homes:
+            uid = home["unique_id"]
+            projected = _project_text(
+                home, sources.get(uid, []), incoming.get(uid) if incoming else None
+            )
+            if projected[:3] != (
+                home["description"],
+                home["descriptions_json"],
+                home["source_text_json"],
+            ):
+                updates.append(projected)
+        if updates:
+            await conn.executemany(
+                """UPDATE properties SET description = ?, descriptions_json = ?,
+                   source_text_json = ?
+                   WHERE unique_id = ?""",
+                updates,
+            )
 
 
 async def persist_merged_text(
@@ -119,6 +168,7 @@ async def persist_merged_text(
     """
     canonical_id = unique_id or merged.unique_id
     incoming = merged.text_by_source
+    observations = []
     for source, evidence in incoming.items():
         url = merged.source_urls.get(source)
         if url is None:
@@ -129,5 +179,6 @@ async def persist_merged_text(
             (source.value, str(url), canonical_id),
         )
         for row in await cursor.fetchall():
-            await apply_source_text(conn, row["unique_id"], evidence)
-    await refresh_merged_text(conn, canonical_id, incoming)
+            observations.append((row["unique_id"], evidence))
+    await apply_source_texts(conn, observations)
+    await refresh_merged_texts(conn, [canonical_id], incoming={canonical_id: incoming})

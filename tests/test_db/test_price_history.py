@@ -211,6 +211,41 @@ class TestDetectAndRecordPriceChange:
 
 
 class TestGetPriceHistory:
+    async def test_same_second_revisions_agree_on_the_latest_price(self, storage, prop_a):
+        await storage.save_property(prop_a)
+        await storage.mark_notified(prop_a.unique_id)
+        await storage.record_search_observations(
+            [prop_a.model_copy(update={"price_pcm": 1700}), prop_a]
+        )
+        # SQLite's default timestamps only have second precision.
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE price_history SET detected_at = '2026-11-01 09:00:00'")
+
+        history = await storage.get_price_history(prop_a.unique_id)
+        assert [revision["change_amount"] for revision in history] == [200, -200]
+        card = await storage.web.get_property_card(prop_a.unique_id)
+        assert card["last_price_change"] == 200
+        assert card["price_pcm"] == 1900
+        assert await storage.deliveries.pending() == []
+
+    @pytest.mark.parametrize("damaged", ["{", "[]", '{"value":"invalid"}'])
+    async def test_unreadable_old_assessment_cannot_lose_a_price_change(
+        self, storage, merged_a, damaged
+    ):
+        await storage.save_merged_property(merged_a)
+        await storage.save_quality_analysis(merged_a.unique_id, _make_analysis())
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE quality_analyses SET analysis_json = ?", (damaged,))
+        await storage.record_search_observations(
+            [merged_a.canonical.model_copy(update={"price_pcm": 1700})]
+        )
+        assert (await storage.get_price_history(merged_a.unique_id))[0]["change_amount"] == -200
+        async with storage._read_connection() as conn:
+            row = await (
+                await conn.execute("SELECT analysis_json FROM quality_analyses")
+            ).fetchone()
+            assert row[0] == damaged
+
     @pytest.mark.asyncio
     async def test_empty(self, storage: PropertyStorage, merged_a: MergedProperty) -> None:
         await storage.save_merged_property(merged_a)
