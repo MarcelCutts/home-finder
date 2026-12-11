@@ -71,7 +71,9 @@ async def retain_source_listings(
             for prop in properties
         ),
     )
-    await refresh_merged_texts(conn, linked)
+    await refresh_merged_texts(
+        conn, linked, observed_ids=None if canonical else {prop.unique_id for prop in properties}
+    )
 
 
 async def link_canonical_listing(

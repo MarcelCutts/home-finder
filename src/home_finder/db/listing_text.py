@@ -1,4 +1,4 @@
-"""Persist current listing text within the caller's owned transaction."""
+"""Persist listing text and rebuild merged projections within the caller's transaction."""
 
 from __future__ import annotations
 
@@ -114,22 +114,50 @@ def _project_text(
     )
 
 
+def projected_price_range(
+    home: aiosqlite.Row, members: list[aiosqlite.Row], selected_price: int
+) -> tuple[int, int]:
+    """Include the selected price even if a newer quote differs from a cross-platform pick."""
+    prices = [selected_price, *(member["price_pcm"] for member in members)]
+    platforms = {member["source"] for member in members}
+    links = {(member["source"], member["url"]) for member in members}
+    try:
+        expected = json.loads(home["sources"] or "[]")
+        urls = json.loads(home["source_urls"] or "{}")
+        complete = (
+            isinstance(expected, list)
+            and isinstance(urls, dict)
+            and set(expected) <= platforms
+            and urls.items() <= links
+        )
+    except (TypeError, json.JSONDecodeError):
+        complete = False
+    if not complete:
+        # A merged home may predate one of its provider rows. Until each link
+        # exists we cannot tell which source contributed the previous extremes.
+        prices.extend(home[k] for k in ("min_price", "max_price") if home[k] is not None)
+    return min(prices), max(prices)
+
+
 async def refresh_merged_texts(
     conn: aiosqlite.Connection,
     unique_ids: Iterable[str],
     *,
     incoming: Mapping[str, dict[PropertySource, ListingTextEvidence]] | None = None,
+    observed_ids: set[str] | None = None,
 ) -> None:
     """Rebuild affected projections from the full membership, including unobserved sources."""
     for placeholders, batch in id_batches(unique_ids):
         async with conn.execute(
-            f"""SELECT unique_id, source, description, descriptions_json, source_text_json
+            f"""SELECT unique_id, source, description, descriptions_json, source_text_json,
+                       sources, source_urls, price_pcm, min_price, max_price
                 FROM properties WHERE unique_id IN ({placeholders})""",
             batch,
         ) as cursor:
             homes = await cursor.fetchall()
         async with conn.execute(
-            f"""SELECT merged_id, source, description, text_json FROM source_listings
+            f"""SELECT merged_id, unique_id, source, url, price_pcm, description, text_json
+                FROM source_listings
                 WHERE merged_id IN ({placeholders}) ORDER BY merged_id, last_seen, unique_id""",
             batch,
         ) as cursor:
@@ -137,23 +165,34 @@ async def refresh_merged_texts(
             for row in await cursor.fetchall():
                 sources.setdefault(row["merged_id"], []).append(row)
         updates = []
+        ranges = []
         for home in homes:
             uid = home["unique_id"]
-            projected = _project_text(
-                home, sources.get(uid, []), incoming.get(uid) if incoming else None
-            )
+            members = sources.get(uid, [])
+            projected = _project_text(home, members, incoming.get(uid) if incoming else None)
             if projected[:3] != (
                 home["description"],
                 home["descriptions_json"],
                 home["source_text_json"],
             ):
                 updates.append(projected)
+            # A secondary receipt can change the range without a price revision.
+            if observed_ids and any(
+                m["unique_id"] != uid and m["unique_id"] in observed_ids for m in members
+            ):
+                bounds = projected_price_range(home, members, home["price_pcm"])
+                if bounds != (home["min_price"], home["max_price"]):
+                    ranges.append((*bounds, uid))
         if updates:
             await conn.executemany(
                 """UPDATE properties SET description = ?, descriptions_json = ?,
                    source_text_json = ?
                    WHERE unique_id = ?""",
                 updates,
+            )
+        if ranges:
+            await conn.executemany(
+                "UPDATE properties SET min_price=?, max_price=? WHERE unique_id=?", ranges
             )
 
 

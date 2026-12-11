@@ -9,6 +9,7 @@ import aiosqlite
 from home_finder.analysis.value import assess_value
 from home_finder.db.batches import id_batches
 from home_finder.db.delivery import enqueue_price_drop
+from home_finder.db.listing_text import projected_price_range
 from home_finder.filters.fit_score import FIT_SCORE_VERSION, compute_fit_score
 from home_finder.logging import get_logger
 
@@ -41,34 +42,37 @@ async def record_price_changes(
     conn: aiosqlite.Connection, quotes: Sequence[tuple[str, int, str | None]]
 ) -> list[PriceChange]:
     """Compare (listing ID, price, source) receipts with known homes in receipt order."""
-    known: dict[str, tuple[int, str]] = {}
+    known: dict[str, tuple[int, aiosqlite.Row]] = {}
     for placeholders, batch in id_batches(uid for uid, _, _ in quotes):
         async with conn.execute(
-            f"""SELECT unique_id, price_pcm, source FROM properties
+            f"""SELECT unique_id, price_pcm, source, sources, source_urls, min_price, max_price
+                FROM properties
                 WHERE unique_id IN ({placeholders})""",
             batch,
         ) as cursor:
             for row in await cursor.fetchall():
-                known[row["unique_id"]] = row["price_pcm"], row["source"]
+                known[row["unique_id"]] = row["price_pcm"], row
 
     changes = []
     for uid, price, source in quotes:
         if uid not in known:
             continue
-        old_price, canonical_source = known[uid]
-        if source is not None and source not in {canonical_source, "cross_platform"}:
+        old_price, home = known[uid]
+        if source is not None and source not in {home["source"], "cross_platform"}:
             logger.warning("price_observation_source_mismatch", unique_id=uid)
             continue
         if old_price == price:
             continue
         change = PriceChange(uid, old_price, price, source)
-        await _record_revision(conn, change)
-        known[uid] = price, canonical_source
+        await _record_revision(conn, change, home)
+        known[uid] = price, home
         changes.append(change)
     return changes
 
 
-async def _record_revision(conn: aiosqlite.Connection, change: PriceChange) -> None:
+async def _record_revision(
+    conn: aiosqlite.Connection, change: PriceChange, home: aiosqlite.Row
+) -> None:
     uid, price = change.unique_id, change.new_price
     # A lower quote from another portal can affect the selected price without
     # changing the amount that the canonical portal actually advertised.
@@ -79,10 +83,9 @@ async def _record_revision(conn: aiosqlite.Connection, change: PriceChange) -> N
             (price, uid, uid),
         )
     async with conn.execute(
-        "SELECT price_pcm FROM source_listings WHERE merged_id = ? AND (? OR unique_id != ?)",
-        (uid, change.source == "cross_platform", uid),
+        "SELECT source, url, price_pcm FROM source_listings WHERE merged_id = ?", (uid,)
     ) as cursor:
-        prices = [price, *(r[0] for r in await cursor.fetchall())]
+        bounds = projected_price_range(home, list(await cursor.fetchall()), price)
 
     history = await conn.execute(
         """INSERT INTO price_history
@@ -93,7 +96,7 @@ async def _record_revision(conn: aiosqlite.Connection, change: PriceChange) -> N
     await conn.execute(
         """UPDATE properties SET price_pcm = ?, min_price = ?, max_price = ?,
            price_drop_notified = 0 WHERE unique_id = ?""",
-        (price, min(prices), max(prices), uid),
+        (price, *bounds, uid),
     )
 
     # An in-flight or uncertain alert retains its receipts and requires review.
