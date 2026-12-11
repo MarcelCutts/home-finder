@@ -11,6 +11,7 @@ import aiosqlite
 from pydantic import HttpUrl, ValidationError
 
 from home_finder.db.listing_projection import (
+    SourceMembership,
     projected_price_range,
     text_from_property_row,
     text_from_source_row,
@@ -178,33 +179,14 @@ def row_to_merged_property(
     """
     prop = row_to_property(row)
 
-    sources_list: list[PropertySource] = []
-    source_urls: dict[PropertySource, HttpUrl] = {}
-
+    declared = SourceMembership.from_row(row)
+    membership = declared
     if source_listings:
-        # Build from normalised source_listings rows (deduplicate by source)
-        seen_sources: set[PropertySource] = set()
-        for sl in source_listings:
-            src = PropertySource(sl["source"])
-            if src not in seen_sources:
-                sources_list.append(src)
-                seen_sources.add(src)
-            source_urls[src] = HttpUrl(sl["url"])
-        min_price, max_price = projected_price_range(row, source_listings, prop.price_pcm)
+        membership = declared.with_listings(source_listings)
+        min_price, max_price = projected_price_range(
+            row, source_listings, prop.price_pcm, declared=declared
+        )
     else:
-        # Fall back to JSON parsing (backward compat, deduplicate)
-        if row["sources"]:
-            for s in dict.fromkeys(json.loads(row["sources"])):
-                sources_list.append(PropertySource(s))
-        else:
-            sources_list.append(prop.source)
-
-        if row["source_urls"]:
-            for s, url in json.loads(row["source_urls"]).items():
-                source_urls[PropertySource(s)] = HttpUrl(url)
-        else:
-            source_urls[prop.source] = prop.url
-
         min_price = row["min_price"] if row["min_price"] is not None else prop.price_pcm
         max_price = row["max_price"] if row["max_price"] is not None else prop.price_pcm
 
@@ -241,8 +223,8 @@ def row_to_merged_property(
 
     return MergedProperty(
         canonical=prop,
-        sources=tuple(sources_list),
-        source_urls=source_urls,
+        sources=tuple(PropertySource(name) for name in membership.sources),
+        source_urls={PropertySource(key): HttpUrl(url) for key, url in membership.urls.items()},
         images=gallery,
         floorplan=floorplan_img,
         min_price=min_price,

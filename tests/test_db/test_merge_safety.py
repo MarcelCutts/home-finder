@@ -343,6 +343,25 @@ async def test_committed_merge_repairs_cache_without_repeating_the_merge(
     assert target.read_bytes() == path.read_bytes() == b"accepted source bytes"
 
 
+async def test_pending_row_keeps_its_only_copy_of_an_unlinked_portal(storage, make_merged_property):
+    anchor = make_merged_property(price_pcm=2000)
+    pending = make_merged_property(
+        sources=(PropertySource.ZOOPLA, PropertySource.RIGHTMOVE), price_pcm=1950, max_price=2200
+    )
+    await storage.save_merged_property(anchor)
+    await storage.processing.save_unenriched_property(pending)
+    before = await snapshot(storage)
+    with pytest.raises(MergeBlockedError) as error:
+        await storage.absorb_staging_properties(
+            anchor.unique_id,
+            pending,
+            absorbed_ids=[pending.unique_id],
+            select_new_source_price=True,
+        )
+    assert "unrepresented_source_listing" in error.value.blockers[pending.unique_id]
+    assert await snapshot(storage) == before
+
+
 # Batch writers isolate a refused group
 
 

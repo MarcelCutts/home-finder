@@ -45,7 +45,8 @@ async def record_price_changes(
     known: dict[str, tuple[int, aiosqlite.Row]] = {}
     for placeholders, batch in id_batches(uid for uid, _, _ in quotes):
         async with conn.execute(
-            f"""SELECT unique_id, price_pcm, source, sources, source_urls, min_price, max_price
+            f"""SELECT unique_id, price_pcm, source, url, sources, source_urls,
+                       min_price, max_price
                 FROM properties
                 WHERE unique_id IN ({placeholders})""",
             batch,

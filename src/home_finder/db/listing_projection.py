@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
@@ -114,25 +115,62 @@ def _project_text(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SourceMembership:
+    """Portal names and URLs can predate a link to a specific listing ID."""
+
+    sources: tuple[str, ...]
+    urls: dict[str, str]
+    valid: bool = True
+
+    @classmethod
+    def from_row(cls, home: aiosqlite.Row) -> SourceMembership:
+        canonical = home["source"]
+        urls = {canonical: home["url"]}
+        try:
+            names = json.loads(home["sources"] or "[]")
+            saved = json.loads(home["source_urls"] or "{}")
+            if (
+                isinstance(names, list)
+                and isinstance(saved, dict)
+                and all(isinstance(url, str) for url in saved.values())
+            ):
+                platforms = (PropertySource(name).value for name in [canonical, *names, *saved])
+                return cls(tuple(dict.fromkeys(platforms)), {**urls, **saved})
+        except (TypeError, ValueError):
+            pass
+        # Unknown declarations must never grant permission to retire a row.
+        return cls((canonical,), urls, valid=False)
+
+    def represented_by(self, listings: Sequence[aiosqlite.Row]) -> bool:
+        """Can these provider rows account for all the projected evidence?"""
+        return (
+            self.valid
+            and set(self.sources) <= {r["source"] for r in listings}
+            and self.urls.items() <= {(r["source"], r["url"]) for r in listings}
+        )
+
+    def with_listings(self, listings: Sequence[aiosqlite.Row]) -> SourceMembership:
+        """Overlay current links while retaining portals with no linked row yet."""
+        sources = dict.fromkeys(self.sources)
+        urls = self.urls.copy()
+        for listing in listings:
+            source = listing["source"]
+            sources[source] = None
+            urls[source] = listing["url"]
+        return SourceMembership(tuple(sources), urls, self.valid)
+
+
 def projected_price_range(
-    home: aiosqlite.Row, members: Sequence[aiosqlite.Row], selected_price: int
+    home: aiosqlite.Row,
+    members: Sequence[aiosqlite.Row],
+    selected_price: int,
+    *,
+    declared: SourceMembership | None = None,
 ) -> tuple[int, int]:
     """Include the selected price even if a newer quote differs from a cross-platform pick."""
     prices = [selected_price, *(member["price_pcm"] for member in members)]
-    platforms = {member["source"] for member in members}
-    links = {(member["source"], member["url"]) for member in members}
-    try:
-        expected = json.loads(home["sources"] or "[]")
-        urls = json.loads(home["source_urls"] or "{}")
-        complete = (
-            isinstance(expected, list)
-            and isinstance(urls, dict)
-            and set(expected) <= platforms
-            and urls.items() <= links
-        )
-    except (TypeError, json.JSONDecodeError):
-        complete = False
-    if not complete:
+    if not (declared or SourceMembership.from_row(home)).represented_by(members):
         # A merged home may predate one of its provider rows. Until each link
         # exists we cannot tell which source contributed the previous extremes.
         prices.extend(home[k] for k in ("min_price", "max_price") if home[k] is not None)
@@ -149,7 +187,7 @@ async def refresh_merged_projections(
     """Rebuild affected projections from the full membership, including unobserved sources."""
     for placeholders, batch in id_batches(unique_ids):
         async with conn.execute(
-            f"""SELECT unique_id, source, description, descriptions_json, source_text_json,
+            f"""SELECT unique_id, source, url, description, descriptions_json, source_text_json,
                        sources, source_urls, price_pcm, min_price, max_price
                 FROM properties WHERE unique_id IN ({placeholders})""",
             batch,

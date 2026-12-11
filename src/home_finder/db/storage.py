@@ -25,6 +25,7 @@ from home_finder.db.image_ops import (
     upsert_property_images,
 )
 from home_finder.db.listing_projection import (
+    SourceMembership,
     apply_source_texts,
     persist_merged_text,
     projected_price_range,
@@ -729,7 +730,7 @@ class PropertyStorage:
                 await ensure_staging_merge(conn, existing_unique_id, absorbed_ids)
             async with conn.execute(
                 """SELECT p.price_pcm, p.min_price, p.max_price, p.sources, p.source_urls,
-                          p.source, sl.unique_id AS member_id, sl.source AS member_source
+                          p.source, p.url, sl.unique_id AS member_id, sl.source AS member_source
                    FROM properties p LEFT JOIN source_listings sl ON sl.merged_id = p.unique_id
                    WHERE p.unique_id = ?""",
                 (existing_unique_id,),
@@ -739,6 +740,9 @@ class PropertyStorage:
                 logger.warning("update_merged_sources_missing_home", unique_id=existing_unique_id)
                 return None
             home = previous[0]
+            declared = SourceMembership.from_row(home)
+            if not declared.valid:
+                raise MergeBlockedError({existing_unique_id: ["invalid_source_membership"]})
             previous_members = {r["member_id"] for r in previous if r["member_id"] is not None}
             # Link absorbed source listings to this golden record
             if absorbed_ids:
@@ -761,12 +765,11 @@ class PropertyStorage:
 
             # Deduplicate sources (same platform may appear via multiple listings)
             # ORDER BY last_seen ASC retains the existing URL selection policy.
-            sources = list(dict.fromkeys(r["source"] for r in rows))
-            source_urls = {r["source"]: r["url"] for r in rows}
-            low, high = projected_price_range(home, rows, home["price_pcm"])
+            membership = declared.with_listings(rows)
+            low, high = projected_price_range(home, rows, home["price_pcm"], declared=declared)
             # Compare only platforms that actually joined under this write lock.
             # Replaying a merge must not manufacture a second price event.
-            previous_sources = {home["source"], *(r["member_source"] for r in previous)}
+            previous_sources = {*declared.sources, *(r["member_source"] for r in previous)}
             lower_quote = min(
                 (
                     row["price_pcm"]
@@ -788,8 +791,8 @@ class PropertyStorage:
                 WHERE unique_id = ?
                 """,
                 (
-                    json.dumps(sources),
-                    json.dumps(source_urls),
+                    json.dumps(membership.sources),
+                    json.dumps(membership.urls),
                     low,
                     high,
                     datetime.now(UTC).isoformat(),
@@ -822,7 +825,7 @@ class PropertyStorage:
         logger.info(
             "merged_sources_updated" if _conn is None else "merge_projection_prepared",
             unique_id=existing_unique_id,
-            sources=sources,
+            sources=membership.sources,
             min_price=low,
             max_price=high,
         )

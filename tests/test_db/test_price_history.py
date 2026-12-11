@@ -505,3 +505,37 @@ class TestValueRecomputeOnPriceChange:
         row = await cursor.fetchone()
         data = json.loads(row["analysis_json"])
         assert data["value"]["quality_adjusted_rating"] is None
+
+
+@pytest.mark.parametrize("source", [PropertySource.RIGHTMOVE, PropertySource.ZOOPLA])
+async def test_merge_remembers_portals_declared_before_links_were_available(
+    storage, make_merged_property, make_property, source
+):
+    home = make_merged_property(
+        sources=(PropertySource.OPENRENT, PropertySource.RIGHTMOVE),
+        source_id="42",
+        price_pcm=2000,
+        max_price=2200,
+    )
+    await storage.save_merged_property(home)
+    await storage.mark_notified(home.unique_id)
+    existing = source == PropertySource.RIGHTMOVE
+    if existing:
+        # A legacy home can have just its source URLs and no normalized rows.
+        async with storage._transaction() as conn:
+            await conn.execute("DELETE FROM source_listings")
+    incoming = make_property(source=source, source_id="42", price_pcm=1950)
+    await storage.upsert_source_listings([incoming])
+    await storage.absorb_staging_properties(
+        home.unique_id, home, absorbed_ids=[incoming.unique_id], select_new_source_price=True
+    )
+
+    card = await storage.web.get_property_card(home.unique_id)
+    (anchor,) = await storage.get_recent_properties_for_dedup()
+    for platform, url in home.source_urls.items():
+        assert card["source_urls_dict"][platform.value] == str(url)
+        assert anchor.source_urls[platform] == url
+    assert card["max_price"] == anchor.max_price == 2200
+    assert card["price_pcm"] == (2000 if existing else 1950)
+    assert len(await storage.get_price_history(home.unique_id)) == (0 if existing else 1)
+    assert len(await storage.deliveries.pending()) == (0 if existing else 1)
