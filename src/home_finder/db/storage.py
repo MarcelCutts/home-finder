@@ -15,7 +15,11 @@ from typing import Any, Final
 
 import aiosqlite
 
-from home_finder.db.delivery import DeliveryRepository, enqueue_price_drop
+from home_finder.db.delivery import (
+    DeliveryRepository,
+    enqueue_price_drop,
+    suppress_stopped_deliveries,
+)
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
 from home_finder.db.image_ops import upsert_property_images
 from home_finder.db.listing_text import (
@@ -1508,6 +1512,7 @@ class PropertyStorage:
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (unique_id, from_status, new_status.value, note, source, telegram_update_id),
             )
+            await suppress_stopped_deliveries(conn, unique_id)
         logger.debug(
             "user_status_updated",
             unique_id=unique_id,
@@ -1819,6 +1824,8 @@ class PropertyStorage:
                 """,
                 (now, reason, unique_id),
             )
+            if cursor.rowcount:
+                await suppress_stopped_deliveries(conn, unique_id)
         updated = cursor.rowcount > 0
         if updated:
             logger.info(

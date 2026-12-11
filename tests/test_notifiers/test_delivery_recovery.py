@@ -440,9 +440,36 @@ async def test_recipient_change_never_inherits_earlier_receipts(
         assert json.loads(row["receipts_json"]) == [[11, 12, 13]]
         await storage.deliveries.resolve(key, "suppress", "fixture:recipient_changed")
         await storage.deliveries.recover()
-        assert (await storage.deliveries.get(key))["state"] == "suppressed"
+        stopped = await storage.deliveries.get(key)
+        assert stopped["state"] == "suppressed"
+        assert stopped["retry_at"] == row["retry_at"]
+        assert await status(storage, enriched_merged_property.unique_id) == "dashboard_only"
         assert not await deliver(changed, storage.deliveries, key)
         assert not bot2.mock_calls
+
+
+async def test_retry_after_correcting_recipient_preserves_original_cooldown(
+    tmp_path, enriched_merged_property, delivery_analysis
+):
+    now = datetime(2026, 10, 10, tzinfo=UTC)
+    async with PropertyStorage(str(tmp_path / "cooldown.db")) as storage:
+        storage.deliveries._clock = lambda: now
+        key = await seed(storage, enriched_merged_property, delivery_analysis)
+        sender, bot = notifier(storage)
+        bot.send_media_group.side_effect = TelegramRetryAfter(
+            method=METHOD, message="flood", retry_after=60
+        )
+        assert not await deliver(sender, storage.deliveries, key)
+        changed, _ = notifier(storage, chat_id=999)
+        assert not await deliver(changed, storage.deliveries, key)
+        await storage.deliveries.resolve(key, "retry", "fixture:corrected_recipient")
+        bot.send_media_group.side_effect = None
+        storage.deliveries._clock = lambda: now + timedelta(seconds=59)
+        assert not await deliver(sender, storage.deliveries, key)
+        bot.send_media_group.assert_called_once()
+        storage.deliveries._clock = lambda: now + timedelta(seconds=60)
+        assert await deliver(sender, storage.deliveries, key)
+        assert bot.send_media_group.call_count == 2
 
 
 async def test_atomic_intent_creation_and_sent_reanalysis(
@@ -506,6 +533,44 @@ async def test_latest_price_change_keeps_its_own_delivery_state(
         assert "1,600" in bot.send_message.call_args.kwargs["text"]
 
 
+@pytest.mark.parametrize("outcome", ["waiting", "blocked", "uncertain"])
+async def test_superseded_in_flight_drop_cannot_be_retried_at_an_obsolete_price(
+    tmp_path, enriched_merged_property, outcome
+):
+    uid = enriched_merged_property.unique_id
+    path = str(tmp_path / "superseded-drop.db")
+    async with PropertyStorage(path) as storage:
+        await storage.save_merged_property(enriched_merged_property)
+        await storage.mark_notified(uid)
+        await storage.detect_and_record_price_change(uid, 1700)
+        (key,) = await storage.deliveries.pending()
+        sender, bot = notifier(storage)
+
+        async def changed_price(**kwargs):
+            await storage.detect_and_record_price_change(uid, 1900)
+            assert (await storage.deliveries.get(key))["state"] == "sending"
+            if outcome == "waiting":
+                raise TelegramRetryAfter(method=METHOD, message="flood", retry_after=60)
+            if outcome == "blocked":
+                raise TelegramForbiddenError(method=METHOD, message="blocked")
+            raise TimeoutError
+
+        bot.send_message.side_effect = changed_price
+        assert not await deliver(sender, storage.deliveries, key)
+        bot.send_message.assert_called_once()
+        if outcome == "uncertain":
+            assert (await storage.deliveries.get(key))["state"] == "uncertain"
+            await storage.deliveries.resolve(key, "retry", "fixture:confirmed_undelivered")
+
+    async with PropertyStorage(path) as storage:
+        await storage.deliveries.recover()
+        row = await storage.deliveries.get(key)
+        assert (row["state"], row["reason"]) == ("suppressed", "superseded_price")
+        assert bool(row["retry_at"]) == (outcome == "waiting")
+        assert await storage.deliveries.pending() == []
+        assert await status(storage, uid) == "sent"
+
+
 @pytest.mark.parametrize("price_failure", [None, "rejected", "recipient_changed"])
 async def test_unstarted_price_drop_is_superseded_even_by_a_rise(
     tmp_path, enriched_merged_property, delivery_analysis, price_failure
@@ -563,6 +628,7 @@ async def test_legacy_outcomes_require_review_and_report_redacts_content(
     async with PropertyStorage(str(path)) as storage:
         await storage.deliveries.recover()
         assert (await storage.deliveries.get(key))["state"] == "suppressed"
+        assert await status(storage, enriched_merged_property.unique_id) == "dashboard_only"
 
 
 @pytest.mark.parametrize("change", ["missing", "changed"])
