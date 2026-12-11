@@ -2,6 +2,9 @@
 
 import asyncio
 import io
+import re
+from dataclasses import dataclass
+from math import isqrt
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +25,7 @@ logger = get_logger(__name__)
 # Research suggests 10-12 for 64-bit pHash, but real estate images
 # have watermarks/crops that increase variance.
 HASH_DISTANCE_THRESHOLD = 8
+_HEX_DIGEST = re.compile(r"[0-9a-fA-F]+")
 
 # File prefixes/content markers for SVGs (can't be perceptually hashed)
 _SVG_EXTENSIONS = (".svg",)
@@ -69,6 +73,33 @@ async def fetch_and_hash_image(
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Hash:
+    size: int
+    bits: int
+
+    def matches(self, other: "_Hash") -> bool:
+        # Each set bit in the XOR is one differing pixel in the hash.
+        return (
+            self.size == other.size
+            and (self.bits ^ other.bits).bit_count() <= HASH_DISTANCE_THRESHOLD
+        )
+
+
+def _decode_hash(digest: str | None) -> _Hash | None:
+    """Read a square ImageHash digest without constructing a NumPy array."""
+    if not isinstance(digest, str) or not _HEX_DIGEST.fullmatch(digest):
+        return None
+    # ImageHash pads a square bit grid to whole hex digits with leading zeroes.
+    # Keep its size so different grids cannot match even if their values agree.
+    size = isqrt(4 * len(digest))
+    bit_count = size * size
+    bits = int(digest, 16)
+    if (bit_count + 3) // 4 != len(digest) or bits.bit_length() > bit_count:
+        return None
+    return _Hash(size, bits)
+
+
 def hashes_match(hash1: str | None, hash2: str | None) -> bool:
     """Check if two image hashes are similar enough to be the same image.
 
@@ -79,17 +110,9 @@ def hashes_match(hash1: str | None, hash2: str | None) -> bool:
     Returns:
         True if hashes are within threshold distance.
     """
-    if not hash1 or not hash2:
-        return False
-
-    try:
-        h1 = imagehash.hex_to_hash(hash1)
-        h2 = imagehash.hex_to_hash(hash2)
-        distance = h1 - h2  # Hamming distance
-        return distance <= HASH_DISTANCE_THRESHOLD
-    except Exception:
-        logger.debug("hash_comparison_failed", hash1=hash1, hash2=hash2, exc_info=True)
-        return False
+    left = _decode_hash(hash1)
+    right = _decode_hash(hash2)
+    return left is not None and right is not None and left.matches(right)
 
 
 async def fetch_image_hashes_batch(
@@ -255,14 +278,19 @@ def count_gallery_hash_matches(
     if not hashes1 or not hashes2:
         return 0
 
-    matched_indices: set[int] = set()
-    count = 0
-
-    for h1 in hashes1:
-        for j, h2 in enumerate(hashes2):
-            if j not in matched_indices and hashes_match(h1, h2):
-                count += 1
-                matched_indices.add(j)
+    # Decode each digest once. Removing the first match preserves gallery order
+    # and lets identical photos at different indices be counted independently.
+    remaining = [h for digest in hashes2 if (h := _decode_hash(digest)) is not None]
+    initial_count = len(remaining)
+    for digest in hashes1:
+        if not remaining:
+            break
+        left = _decode_hash(digest)
+        if left is None:
+            continue
+        for index, right in enumerate(remaining):
+            if left.matches(right):
+                del remaining[index]
                 break
 
-    return count
+    return initial_count - len(remaining)
