@@ -151,3 +151,54 @@ async def test_bad_stored_media_cannot_block_other_photos_or_homes(
         conn.execute("SELECT COUNT(*) FROM property_images WHERE url='malformed'") as cur,
     ):
         assert (await cur.fetchone())[0] == 1
+
+
+async def test_reanalysis_accepts_exact_outcodes_and_never_expands_wildcards(
+    storage, make_merged_property, make_quality_analysis
+):
+    homes = [
+        make_merged_property(postcode=postcode)
+        for postcode in ("E8", "E8 1AB", "E18 2AB", "E9", "N1 1AB", None)
+    ]
+    for home in homes:
+        await storage.save_merged_property(home)
+        await storage.save_quality_analysis(home.unique_id, make_quality_analysis())
+
+    repo = storage.processing
+    assert await repo.request_reanalysis_by_filter(outcodes=["%", "E_"]) == 0
+    assert await repo.request_reanalysis_by_filter(outcodes=[" e8 ", "E8"]) == 2
+    expected = {home.unique_id for home in homes[:2]}
+    assert {home.unique_id for home in await repo.get_reanalysis_queue()} == expected
+
+    await repo.request_reanalysis_by_filter(all_properties=True)
+    assert {home.unique_id for home in await repo.get_reanalysis_queue(outcode="e8")} == expected
+    assert await repo.get_reanalysis_queue(outcode="%") == []
+
+
+async def test_large_fallback_recovery_keeps_delivered_and_exhausted_work_separate(storage):
+    repo = storage.processing
+    async with storage._transaction() as conn:
+        await conn.executemany(
+            """INSERT INTO properties (unique_id, source, source_id, url, title, price_pcm,
+               bedrooms, address, first_seen, notification_status, analysis_attempts)
+               VALUES (?, 'openrent', ?, 'https://example.org/', 'Test', 1900, 1,
+                       'Test Road', CURRENT_TIMESTAMP, ?, ?)""",
+            [
+                (f"openrent:{i}", str(i), status, attempts)
+                for i, (status, attempts) in enumerate(
+                    [("pending", 1)] * 1001 + [("sent", 2), ("failed", 3)]
+                )
+            ],
+        )
+        await conn.execute(
+            """INSERT INTO quality_analyses(property_unique_id,analysis_json)
+               SELECT unique_id,'{}' FROM properties"""
+        )
+    assert await repo.reset_failed_analyses() == 1002
+    assert (await repo.pending_analysis_batch(limit=1)).total == 1001
+    assert [m.unique_id for m in await repo.get_reanalysis_queue()] == ["openrent:1001"]
+    sent = await storage.web.get_property_detail("openrent:1001")
+    assert sent["notification_status"] == "sent"
+    failed = await storage.web.get_property_detail("openrent:1002")
+    assert failed["analysis_exhausted_reason"] == "initial_failure_limit"
+    assert failed["analysis_json"] == "{}"

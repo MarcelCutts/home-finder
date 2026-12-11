@@ -5,7 +5,7 @@ from collections.abc import Iterable, Sequence
 import aiosqlite
 from pydantic import ValidationError
 
-from home_finder.db.batches import id_batches
+from home_finder.db.sql import id_batches
 from home_finder.logging import get_logger
 from home_finder.models import PropertyImage
 

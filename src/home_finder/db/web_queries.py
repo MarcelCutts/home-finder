@@ -18,6 +18,7 @@ from home_finder.db.row_mappers import (
     PropertyListItem,
     parse_json_fields,
 )
+from home_finder.db.sql import PROPERTY_OUTCODE_SQL
 from home_finder.logging import get_logger
 from home_finder.models import PropertyLowlight, PropertyQualityAnalysis
 from home_finder.models.notifications import NotificationDecision
@@ -263,10 +264,7 @@ def build_filter_clauses(
             where_clauses.append("0")  # An unknown area cannot match a home.
         else:
             placeholders = ", ".join("?" for _ in outcodes)
-            where_clauses.append(
-                "UPPER(SUBSTR(TRIM(p.postcode), 1, INSTR(TRIM(p.postcode) || ' ', ' ') - 1)) "
-                f"IN ({placeholders})"
-            )
+            where_clauses.append(f"{PROPERTY_OUTCODE_SQL} IN ({placeholders})")
             params.extend(outcodes)
     if filters.added:
         days_map = {v: d for v, _, d in ADDED_OPTIONS}

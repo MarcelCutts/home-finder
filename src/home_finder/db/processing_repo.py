@@ -21,6 +21,7 @@ from home_finder.db.row_mappers import (
     row_to_merged_property,
 )
 from home_finder.db.source_listing_ops import link_canonical_listing, link_source_listings_by_url
+from home_finder.db.sql import PROPERTY_OUTCODE_SQL, id_batches
 from home_finder.logging import get_logger
 from home_finder.models import (
     MergedProperty,
@@ -589,66 +590,55 @@ class ProcessingRepository:
             if not rows:
                 return 0
 
-            retryable = [
-                row["unique_id"]
-                for row in rows
-                if (row["analysis_attempts"] or 0) < max_analysis_attempts
-            ]
-            exhausted = [
-                row["unique_id"]
-                for row in rows
-                if (row["analysis_attempts"] or 0) >= max_analysis_attempts
-            ]
+            pending: list[str] = []
+            sent: list[str] = []
+            exhausted: list[str] = []
+            for row in rows:
+                if (row["analysis_attempts"] or 0) >= max_analysis_attempts:
+                    exhausted.append(row["unique_id"])
+                elif row["notification_status"] == NotificationStatus.SENT.value:
+                    sent.append(row["unique_id"])
+                else:
+                    pending.append(row["unique_id"])
 
-            if exhausted:
-                await conn.executemany(
-                    """UPDATE properties SET analysis_exhausted_reason='initial_failure_limit',
+            now = datetime.now(UTC).isoformat()
+            for placeholders, batch in id_batches(exhausted):
+                await conn.execute(
+                    f"""UPDATE properties SET analysis_exhausted_reason='initial_failure_limit',
                            analysis_exhausted_at=COALESCE(analysis_exhausted_at, ?)
-                       WHERE unique_id=?""",
-                    [(datetime.now(UTC).isoformat(), uid) for uid in exhausted],
-                )
-                logger.warning(
-                    "analysis_retries_exhausted",
-                    count=len(exhausted),
-                    unique_ids=exhausted,
-                    max_attempts=max_analysis_attempts,
+                        WHERE unique_id IN ({placeholders})""",
+                    [now, *batch],
                 )
 
-            if not retryable:
-                return 0
-
-            # Recover already-delivered fallbacks without creating another alert.
-            sent_ids = [
-                row["unique_id"]
-                for row in rows
-                if row["unique_id"] in retryable and row["notification_status"] == "sent"
-            ]
-            if sent_ids:
-                await conn.executemany(
-                    """UPDATE quality_analyses
-                       SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                       WHERE property_unique_id = ?""",
-                    [(datetime.now(UTC).isoformat(), uid) for uid in sent_ids],
+            # Delivered fallbacks retain their alert and the first request time.
+            for placeholders, batch in id_batches(sent):
+                await conn.execute(
+                    f"""UPDATE quality_analyses SET reanalysis_requested_at = ?
+                        WHERE reanalysis_requested_at IS NULL
+                          AND property_unique_id IN ({placeholders})""",
+                    [now, *batch],
                 )
-            ids = [uid for uid in retryable if uid not in sent_ids]
-            if not ids:
-                return len(sent_ids)
-            placeholders = ",".join("?" * len(ids))
 
-            await conn.execute(
-                f"DELETE FROM quality_analyses WHERE property_unique_id IN ({placeholders})",
-                ids,
+            for placeholders, batch in id_batches(pending):
+                await conn.execute(
+                    f"DELETE FROM quality_analyses WHERE property_unique_id IN ({placeholders})",
+                    batch,
+                )
+                await conn.execute(
+                    f"""UPDATE properties SET notification_status = ?
+                        WHERE unique_id IN ({placeholders})""",
+                    [NotificationStatus.PENDING_ANALYSIS.value, *batch],
+                )
+
+        if exhausted:
+            logger.warning(
+                "analysis_retries_exhausted",
+                count=len(exhausted),
+                max_attempts=max_analysis_attempts,
             )
-            await conn.execute(
-                f"""
-                UPDATE properties SET notification_status = ?
-                WHERE unique_id IN ({placeholders})
-                """,
-                [NotificationStatus.PENDING_ANALYSIS.value, *ids],
-            )
-
-        logger.info("reset_failed_analyses", count=len(ids), unique_ids=ids)
-        return len(retryable)
+        if pending:
+            logger.info("reset_failed_analyses", count=len(pending))
+        return len(pending) + len(sent)
 
     # ------------------------------------------------------------------
     # Re-analysis support
@@ -671,10 +661,7 @@ class ProcessingRepository:
         async with self._transaction() as conn:
             now = datetime.now(UTC).isoformat()
             total = 0
-            chunk_size = 500
-            for i in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[i : i + chunk_size]
-                placeholders = ",".join("?" * len(chunk))
+            for placeholders, chunk in id_batches(dict.fromkeys(unique_ids)):
                 cursor = await conn.execute(
                     f"""
                     UPDATE quality_analyses
@@ -698,47 +685,27 @@ class ProcessingRepository:
         Only targets properties that already have a quality analysis.
 
         Args:
-            outcodes: Outcode prefixes to match (e.g. ["E2", "E8"]).
+            outcodes: Exact outcodes to match (e.g. ["E2", "E8"]).
             all_properties: If True, mark all analyzed properties.
 
         Returns:
             Number of rows updated.
         """
-        if not outcodes and not all_properties:
-            return 0
+        scope = ""
+        params = [datetime.now(UTC).isoformat()]
+        if not all_properties:
+            codes = {code.strip().upper() for code in outcodes or () if code.strip()}
+            if not codes:
+                return 0
+            scope = f"WHERE {PROPERTY_OUTCODE_SQL} IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(codes)))
         async with self._transaction() as conn:
-            now = datetime.now(UTC).isoformat()
-
-            if all_properties:
-                cursor = await conn.execute(
-                    """
-                    UPDATE quality_analyses
+            cursor = await conn.execute(
+                f"""UPDATE quality_analyses
                     SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                    WHERE property_unique_id IN (
-                        SELECT unique_id FROM properties
-                    )
-                    """,
-                    (now,),
-                )
-            else:
-                # Build OR conditions for outcode prefix matching
-                conditions = []
-                params: list[str] = [now]
-                for outcode in outcodes or []:
-                    conditions.append("UPPER(p.postcode) LIKE ?")
-                    params.append(f"{outcode.upper()} %")
-                or_clause = " OR ".join(conditions)
-                cursor = await conn.execute(
-                    f"""
-                    UPDATE quality_analyses
-                    SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                    WHERE property_unique_id IN (
-                        SELECT p.unique_id FROM properties p
-                        WHERE {or_clause}
-                    )
-                    """,
-                    params,
-                )
+                    WHERE property_unique_id IN (SELECT p.unique_id FROM properties p {scope})""",
+                params,
+            )
 
         count = cursor.rowcount
         logger.info(
@@ -760,9 +727,9 @@ class ProcessingRepository:
               AND p.analysis_exhausted_reason IS NULL
         """
         params = []
-        if outcode:
-            selection += " AND UPPER(p.postcode) LIKE ?"
-            params.append(f"{outcode.upper()} %")
+        if outcode is not None:
+            selection += f" AND {PROPERTY_OUTCODE_SQL} = ?"
+            params.append(outcode.strip().upper())
         return await self._assessment_batch(selection, params, limit)
 
     async def get_reanalysis_queue(self, *, outcode: str | None = None) -> list[MergedProperty]:

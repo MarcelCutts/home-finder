@@ -8,7 +8,7 @@ from typing import Any
 
 import aiosqlite
 
-from home_finder.db.batches import id_batches
+from home_finder.db.sql import id_batches
 from home_finder.models import ListingTextEvidence, MergedProperty, PropertySource
 from home_finder.models.listing_text import merge_listing_text
 

@@ -14,7 +14,6 @@ from typing import Any, Final
 
 import aiosqlite
 
-from home_finder.db.batches import id_batches
 from home_finder.db.delivery import (
     DeliveryRepository,
     suppress_stopped_deliveries,
@@ -45,6 +44,7 @@ from home_finder.db.row_mappers import (
 from home_finder.db.runs import RunRepository
 from home_finder.db.source_listing_ops import link_source_listings_by_url, retain_source_listings
 from home_finder.db.spend import SpendRepository
+from home_finder.db.sql import id_batches
 from home_finder.db.web_queries import WebQueryService
 from home_finder.filters.fit_score import compute_fit_score
 from home_finder.logging import get_logger
