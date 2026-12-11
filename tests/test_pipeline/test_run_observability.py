@@ -20,8 +20,8 @@ from home_finder.pipeline.contracts import (
     ReanalysisSummary,
     ScraperMetrics,
 )
-from home_finder.pipeline.event_recorder import PropertyEvent
-from home_finder.pipeline.flow import _run_pipeline_with_storage
+from home_finder.pipeline.event_recorder import EventRecorder, PropertyEvent
+from home_finder.pipeline.flow import _make_notify_callback, _run_pipeline_with_storage
 from home_finder.pipeline.reanalysis import process_reanalysis_queue
 from tests.support.delivery import notifier
 
@@ -212,13 +212,14 @@ async def test_assessment_event_precedes_confirmed_delivery(
 
     with (
         patch("home_finder.pipeline.assessment.PropertyQualityAnalyzer", return_value=analyzer),
-        patch("home_finder.pipeline.flow.asyncio.sleep", new_callable=AsyncMock),
+        patch("home_finder.pipeline.flow.asyncio.sleep", new_callable=AsyncMock) as delay,
     ):
         await _run_pipeline_with_storage(settings, storage)
 
     events = await rows(storage, "property_events")
     assert [event["event_type"] for event in events] == ["assessment_completed", "notified"]
     bot.send_photo.assert_awaited_once()
+    delay.assert_awaited_once_with(1)
     deliveries = await rows(storage, "notification_deliveries")
     assert len(deliveries) == 1
     assert deliveries[0]["state"] == "complete"
@@ -230,25 +231,29 @@ async def test_assessment_event_precedes_confirmed_delivery(
     assert terminal["callback_deliveries_completed"] == 1
 
 
+@pytest.mark.parametrize("image_url", [None, "https://example.com/fixture.jpg"])
 async def test_disabled_analysis_persists_home_and_suppresses_discovery_delivery(
-    settings, storage, boundaries, logs, make_merged_property
+    settings, storage, boundaries, logs, make_merged_property, image_url
 ):
-    merged = make_merged_property(image_url="https://example.com/fixture.jpg")
+    merged = make_merged_property(image_url=image_url)
     boundaries.prepare.return_value = CandidateBatch(candidates=[merged])
     sender, bot = notifier(storage)
     boundaries.factory.return_value = sender
 
-    with patch("home_finder.pipeline.assessment.PropertyQualityAnalyzer") as analyzer_factory:
+    with (
+        patch("home_finder.pipeline.assessment.PropertyQualityAnalyzer") as analyzer_factory,
+        patch("home_finder.pipeline.flow.asyncio.sleep", new_callable=AsyncMock) as delay,
+    ):
         await _run_pipeline_with_storage(settings, storage)
 
     analyzer_factory.assert_not_called()
+    delay.assert_not_awaited()
     assert await storage.get_property(merged.unique_id) is not None
     events = await rows(storage, "property_events")
     assert [event["event_type"] for event in events] == [
         "analysis_skipped",
-        "notification_deferred",
+        "notification_suppressed",
     ]
-    # This legacy diagnostic includes suppressed delivery; its metadata disambiguates it.
     assert json.loads(events[1]["metadata_json"]) == {
         "delivery_state": "suppressed",
         "reason": "assessment_unavailable",
@@ -265,6 +270,43 @@ async def test_disabled_analysis_persists_home_and_suppresses_discovery_delivery
     assert terminal["analysis_skipped"] == 1
     assert terminal["initial_assessments_processed"] == 1
     assert terminal["callback_deliveries_completed"] == 0
+
+
+@pytest.mark.parametrize(
+    ("min_fit", "image_url", "event_type", "metadata"),
+    [
+        (
+            100,
+            "https://example.com/fixture.jpg",
+            "notification_suppressed",
+            {"delivery_state": "suppressed", "reason": "below_min_fit"},
+        ),
+        (0, None, "notification_deferred", {"reason": "no_images"}),
+    ],
+)
+async def test_discovery_selection_and_missing_images_have_distinct_outcomes(
+    storage, make_merged_property, make_quality_analysis, min_fit, image_url, event_type, metadata
+):
+    merged = make_merged_property(image_url=image_url)
+    quality = make_quality_analysis()
+    await storage.processing.save_pre_analysis_properties([merged], {})
+    await storage.processing.complete_analysis(
+        merged.unique_id, quality, notification_policy=NotificationPolicy(min_fit_score=min_fit)
+    )
+    run_id = await storage.runs.create_pipeline_run()
+    sender = AsyncMock()
+    count = [0]
+    async with EventRecorder(storage, run_id) as recorder:
+        callback = _make_notify_callback(sender, storage, count, recorder=recorder)
+        with patch("home_finder.pipeline.flow.asyncio.sleep", new_callable=AsyncMock) as delay:
+            await callback(merged, None, quality)
+
+    sender.send_merged_property_notification.assert_not_awaited()
+    delay.assert_not_awaited()
+    assert count == [0]
+    [event] = await rows(storage, "property_events")
+    assert event["event_type"] == event_type
+    assert json.loads(event["metadata_json"]) == metadata
 
 
 async def test_terminal_delivery_count_only_includes_final_drain_completions(
