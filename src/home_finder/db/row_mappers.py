@@ -10,7 +10,11 @@ from typing import Any, TypedDict
 import aiosqlite
 from pydantic import HttpUrl, ValidationError
 
-from home_finder.db.listing_text import text_from_property_row, text_from_source_row
+from home_finder.db.listing_projection import (
+    projected_price_range,
+    text_from_property_row,
+    text_from_source_row,
+)
 from home_finder.logging import get_logger
 from home_finder.models import (
     ListingTextEvidence,
@@ -186,9 +190,7 @@ def row_to_merged_property(
                 sources_list.append(src)
                 seen_sources.add(src)
             source_urls[src] = HttpUrl(sl["url"])
-        prices = [sl["price_pcm"] for sl in source_listings]
-        min_price = min(prices) if prices else prop.price_pcm
-        max_price = max(prices) if prices else prop.price_pcm
+        min_price, max_price = projected_price_range(row, source_listings, prop.price_pcm)
     else:
         # Fall back to JSON parsing (backward compat, deduplicate)
         if row["sources"]:

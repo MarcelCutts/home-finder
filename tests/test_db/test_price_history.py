@@ -286,6 +286,17 @@ class TestSecondaryQuotes:
         card = await storage.web.get_property_card(merged_a.unique_id)
         assert card["price_pcm"] == 1750
         assert (card["min_price"], card["max_price"]) == (1750, 2100)
+        # An anchor read or later merge must not erase the selected price
+        # when it no longer matches any portal's current quote.
+        (anchor,) = await storage.get_recent_properties_for_dedup(days=None)
+        assert (anchor.min_price, anchor.max_price) == (1750, 2100)
+        extra = make_property(source=PropertySource.RIGHTMOVE, price_pcm=2000)
+        await storage.upsert_source_listings([extra])
+        await storage.update_merged_sources(
+            merged_a.unique_id, anchor, absorbed_ids=[extra.unique_id]
+        )
+        card = await storage.web.get_property_card(merged_a.unique_id)
+        assert (card["price_pcm"], card["min_price"], card["max_price"]) == (1750, 1750, 2100)
         assert len(await storage.get_price_history(merged_a.unique_id)) == 1
         assert await storage.deliveries.get(key) == before
 

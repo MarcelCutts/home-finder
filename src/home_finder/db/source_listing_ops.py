@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import aiosqlite
 from pydantic import HttpUrl
 
-from home_finder.db.listing_text import apply_source_texts, refresh_merged_texts
+from home_finder.db.listing_projection import apply_source_texts, refresh_merged_projections
 from home_finder.db.merge_safety import MergeBlockedError, ensure_staging_merge
 from home_finder.models import ListingTextEvidence, Property, PropertySource
 
@@ -71,7 +71,7 @@ async def retain_source_listings(
             for prop in properties
         ),
     )
-    await refresh_merged_texts(
+    await refresh_merged_projections(
         conn, linked, observed_ids=None if canonical else {prop.unique_id for prop in properties}
     )
 

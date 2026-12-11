@@ -24,10 +24,11 @@ from home_finder.db.image_ops import (
     load_property_images,
     upsert_property_images,
 )
-from home_finder.db.listing_text import (
+from home_finder.db.listing_projection import (
     apply_source_texts,
     persist_merged_text,
-    refresh_merged_texts,
+    projected_price_range,
+    refresh_merged_projections,
     text_from_property_row,
     text_from_source_row,
 )
@@ -670,26 +671,25 @@ class PropertyStorage:
                 logger.debug("loaded_dedup_anchors", count=0, days=days)
                 return []
 
-            # Batch-load source_listings for all properties
-            unique_ids = [row["unique_id"] for row in rows]
-            sl_by_merged: dict[str, list[aiosqlite.Row]] = {}
-            for placeholders, chunk in id_batches(unique_ids):
-                sl_cursor = await conn.execute(
+            # Reconstruct one group at a time so a long lookback neither retains
+            # every member row nor decodes the entire archive without yielding.
+            homes = {row["unique_id"]: row for row in rows}
+            results: list[MergedProperty] = []
+            for placeholders, chunk in id_batches(homes):
+                members: dict[str, list[aiosqlite.Row]] = {}
+                async with conn.execute(
                     f"SELECT * FROM source_listings WHERE merged_id IN ({placeholders})",
                     chunk,
+                ) as cursor:
+                    for listing in await cursor.fetchall():
+                        members.setdefault(listing["merged_id"], []).append(listing)
+                images = await load_images_by_property(conn, chunk)
+                results.extend(
+                    row_to_merged_property(
+                        homes[uid], source_listings=members.get(uid), images=images.get(uid, ())
+                    )
+                    for uid in chunk
                 )
-                for sl in await sl_cursor.fetchall():
-                    sl_by_merged.setdefault(sl["merged_id"], []).append(sl)
-
-            images = await load_images_by_property(conn, unique_ids)
-            results = [
-                row_to_merged_property(
-                    row,
-                    source_listings=sl_by_merged.get(row["unique_id"]),
-                    images=images.get(row["unique_id"], ()),
-                )
-                for row in rows
-            ]
 
             logger.debug(
                 "loaded_dedup_anchors",
@@ -722,11 +722,19 @@ class PropertyStorage:
         """
         absorbed_ids = sorted(set(absorbed_ids or []) - {existing_unique_id})
         async with self._transaction(conn=_conn) as conn:
-            cursor = await conn.execute(
-                "SELECT unique_id FROM source_listings WHERE merged_id = ?",
+            async with conn.execute(
+                """SELECT p.price_pcm, p.min_price, p.max_price, p.sources, p.source_urls,
+                          sl.unique_id AS member_id
+                   FROM properties p LEFT JOIN source_listings sl ON sl.merged_id = p.unique_id
+                   WHERE p.unique_id = ?""",
                 (existing_unique_id,),
-            )
-            previous_members = {row[0] for row in await cursor.fetchall()}
+            ) as cursor:
+                previous = list(await cursor.fetchall())
+            if not previous:
+                logger.warning("update_merged_sources_missing_home", unique_id=existing_unique_id)
+                return
+            home = previous[0]
+            previous_members = {r["member_id"] for r in previous if r["member_id"] is not None}
             # Link absorbed source listings to this golden record
             if absorbed_ids:
                 await ensure_staging_merge(conn, existing_unique_id, absorbed_ids)
@@ -742,7 +750,7 @@ class PropertyStorage:
                    ORDER BY last_seen ASC""",
                 (existing_unique_id,),
             )
-            rows = await cursor.fetchall()
+            rows = list(await cursor.fetchall())
             if not rows:
                 logger.warning("update_merged_sources_no_listings", unique_id=existing_unique_id)
                 return
@@ -751,7 +759,7 @@ class PropertyStorage:
             # ORDER BY last_seen ASC retains the existing URL selection policy.
             sources = list(dict.fromkeys(r["source"] for r in rows))
             source_urls = {r["source"]: r["url"] for r in rows}
-            prices = [r["price_pcm"] for r in rows]
+            low, high = projected_price_range(home, rows, home["price_pcm"])
 
             await conn.execute(
                 """
@@ -766,8 +774,8 @@ class PropertyStorage:
                 (
                     json.dumps(sources),
                     json.dumps(source_urls),
-                    min(prices),
-                    max(prices),
+                    low,
+                    high,
                     datetime.now(UTC).isoformat(),
                     existing_unique_id,
                 ),
@@ -799,8 +807,8 @@ class PropertyStorage:
             "merged_sources_updated" if _conn is None else "merge_projection_prepared",
             unique_id=existing_unique_id,
             sources=sources,
-            min_price=min(prices),
-            max_price=max(prices),
+            min_price=low,
+            max_price=high,
         )
 
     async def absorb_staging_properties(
@@ -1116,7 +1124,7 @@ class PropertyStorage:
                 "UPDATE source_listings SET merged_id = ? WHERE unique_id = ?",
                 [(merged_id, uid) for uid, merged_id in links],
             )
-            await refresh_merged_texts(conn, {merged_id for _, merged_id in links})
+            await refresh_merged_projections(conn, {merged_id for _, merged_id in links})
 
     async def update_source_text(
         self, source_unique_id: str, evidence: ListingTextEvidence
@@ -1134,7 +1142,7 @@ class PropertyStorage:
             if merge_listing_text(previous, evidence) == previous:
                 return False
             linked = await apply_source_texts(conn, [(source_unique_id, evidence)])
-            await refresh_merged_texts(conn, linked)
+            await refresh_merged_projections(conn, linked)
         return True
 
     async def get_all_known_source_ids(self) -> dict[str, set[str]]:

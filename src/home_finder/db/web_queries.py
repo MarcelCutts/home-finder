@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from home_finder.data.location_mappings import resolve_area_outcodes
 from home_finder.db.image_ops import load_property_images
-from home_finder.db.listing_text import text_from_property_row
+from home_finder.db.listing_projection import text_from_property_row
 from home_finder.db.row_mappers import (
     PropertyDetailItem,
     PropertyListItem,

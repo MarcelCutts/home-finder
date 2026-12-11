@@ -14,7 +14,7 @@ import aiosqlite
 from home_finder.db.delivery import enqueue_discovery
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
 from home_finder.db.image_ops import load_images_by_property, upsert_property_images
-from home_finder.db.listing_text import persist_merged_text
+from home_finder.db.listing_projection import persist_merged_text
 from home_finder.db.merge_safety import MergeBlockedError, ensure_canonical_source_owner
 from home_finder.db.row_mappers import (
     build_merged_insert_columns,

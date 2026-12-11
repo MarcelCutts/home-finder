@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import aiosqlite
@@ -115,7 +115,7 @@ def _project_text(
 
 
 def projected_price_range(
-    home: aiosqlite.Row, members: list[aiosqlite.Row], selected_price: int
+    home: aiosqlite.Row, members: Sequence[aiosqlite.Row], selected_price: int
 ) -> tuple[int, int]:
     """Include the selected price even if a newer quote differs from a cross-platform pick."""
     prices = [selected_price, *(member["price_pcm"] for member in members)]
@@ -139,7 +139,7 @@ def projected_price_range(
     return min(prices), max(prices)
 
 
-async def refresh_merged_texts(
+async def refresh_merged_projections(
     conn: aiosqlite.Connection,
     unique_ids: Iterable[str],
     *,
@@ -220,4 +220,4 @@ async def persist_merged_text(
         for row in await cursor.fetchall():
             observations.append((row["unique_id"], evidence))
     await apply_source_texts(conn, observations)
-    await refresh_merged_texts(conn, [canonical_id], incoming={canonical_id: incoming})
+    await refresh_merged_projections(conn, [canonical_id], incoming={canonical_id: incoming})

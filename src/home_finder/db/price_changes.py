@@ -8,7 +8,7 @@ import aiosqlite
 
 from home_finder.analysis.value import assess_value
 from home_finder.db.delivery import enqueue_price_drop
-from home_finder.db.listing_text import projected_price_range
+from home_finder.db.listing_projection import projected_price_range
 from home_finder.db.sql import id_batches
 from home_finder.filters.fit_score import FIT_SCORE_VERSION, compute_fit_score
 from home_finder.logging import get_logger
