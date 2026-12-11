@@ -705,7 +705,7 @@ class PropertyStorage:
         *,
         absorbed_ids: list[str] | None = None,
         _conn: aiosqlite.Connection | None = None,
-    ) -> None:
+    ) -> int | None:
         """Update golden record's denormalized caches from source_listings.
 
         Called after cross-run dedup links new source listings to an anchor.
@@ -719,12 +719,17 @@ class PropertyStorage:
                 source rows owned by an absorbed staging property move together.
                 Established properties and protected histories require review.
             _conn: Explicitly join an owning merge transaction.
+
+        Returns the lowest newly linked platform quote if it beats the
+        selected rent. The caller decides whether to record a revision.
         """
         absorbed_ids = sorted(set(absorbed_ids or []) - {existing_unique_id})
         async with self._transaction(conn=_conn) as conn:
+            if absorbed_ids:
+                await ensure_staging_merge(conn, existing_unique_id, absorbed_ids)
             async with conn.execute(
                 """SELECT p.price_pcm, p.min_price, p.max_price, p.sources, p.source_urls,
-                          sl.unique_id AS member_id
+                          p.source, sl.unique_id AS member_id, sl.source AS member_source
                    FROM properties p LEFT JOIN source_listings sl ON sl.merged_id = p.unique_id
                    WHERE p.unique_id = ?""",
                 (existing_unique_id,),
@@ -732,12 +737,11 @@ class PropertyStorage:
                 previous = list(await cursor.fetchall())
             if not previous:
                 logger.warning("update_merged_sources_missing_home", unique_id=existing_unique_id)
-                return
+                return None
             home = previous[0]
             previous_members = {r["member_id"] for r in previous if r["member_id"] is not None}
             # Link absorbed source listings to this golden record
             if absorbed_ids:
-                await ensure_staging_merge(conn, existing_unique_id, absorbed_ids)
                 await conn.executemany(
                     "UPDATE source_listings SET merged_id = ? WHERE unique_id = ? OR merged_id = ?",
                     [(existing_unique_id, uid, uid) for uid in absorbed_ids],
@@ -753,13 +757,25 @@ class PropertyStorage:
             rows = list(await cursor.fetchall())
             if not rows:
                 logger.warning("update_merged_sources_no_listings", unique_id=existing_unique_id)
-                return
+                return None
 
             # Deduplicate sources (same platform may appear via multiple listings)
             # ORDER BY last_seen ASC retains the existing URL selection policy.
             sources = list(dict.fromkeys(r["source"] for r in rows))
             source_urls = {r["source"]: r["url"] for r in rows}
             low, high = projected_price_range(home, rows, home["price_pcm"])
+            # Compare only platforms that actually joined under this write lock.
+            # Replaying a merge must not manufacture a second price event.
+            previous_sources = {home["source"], *(r["member_source"] for r in previous)}
+            lower_quote = min(
+                (
+                    row["price_pcm"]
+                    for row in rows
+                    if row["source"] not in previous_sources
+                    and row["price_pcm"] < home["price_pcm"]
+                ),
+                default=None,
+            )
 
             await conn.execute(
                 """
@@ -810,14 +826,22 @@ class PropertyStorage:
             min_price=low,
             max_price=high,
         )
+        return lower_quote
 
     async def absorb_staging_properties(
-        self, anchor_id: str, merged: MergedProperty, *, absorbed_ids: list[str]
+        self,
+        anchor_id: str,
+        merged: MergedProperty,
+        *,
+        absorbed_ids: list[str],
+        select_new_source_price: bool = False,
     ) -> list[str]:
         """Atomically move source membership and retire only unprotected staging rows.
 
         Images on disk are deliberately retained. A failed group leaves both
-        sides and their source memberships intact; no partial merge is applied.
+        sides and their source memberships intact. Live collection also records
+        a lower newly linked quote and any alert here. Maintenance merges
+        preserve the selected price.
         Returns the IDs of property rows actually retired (sources may have no
         promoted property row yet). Established identity merge/split is separate.
         """
@@ -827,7 +851,14 @@ class PropertyStorage:
             async with self._transaction() as conn:
                 if not ids:
                     await ensure_staging_merge(conn, anchor_id, ids)
-                await self.update_merged_sources(anchor_id, merged, absorbed_ids=ids, _conn=conn)
+                lower_quote = await self.update_merged_sources(
+                    anchor_id, merged, absorbed_ids=ids, _conn=conn
+                )
+                changes = []
+                if select_new_source_price and lower_quote is not None:
+                    changes = await record_price_changes(
+                        conn, [(anchor_id, lower_quote, "cross_platform")]
+                    )
                 for uid in ids:
                     async with conn.execute(
                         "DELETE FROM properties WHERE unique_id = ?", (uid,)
@@ -855,6 +886,14 @@ class PropertyStorage:
                 exc_info=True,
             )
             raise
+        for change in changes:
+            change.log()
+            logger.info(
+                "cross_platform_price_drop",
+                anchor_id=anchor_id,
+                change=change.amount,
+                new_price=change.new_price,
+            )
         logger.info(
             "canonical_merge_committed",
             anchor_id=anchor_id,

@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+import aiosqlite
 import pytest
 
 from home_finder.matching.deduplication import Deduplicator
@@ -94,6 +95,44 @@ async def test_new_source_updates_the_stored_price_range(storage, matching_listi
     stored = await storage.get_recent_properties_for_dedup(days=30)
     assert len(stored) == 1
     assert (stored[0].min_price, stored[0].max_price) == (1950, 2000)
+
+
+async def test_alert_failure_leaves_the_whole_merge_retryable(storage, matching_listings):
+    anchor, incoming = matching_listings
+    lower = incoming.canonical.model_copy(update={"price_pcm": 1950})
+    incoming = incoming.model_copy(
+        update={"canonical": lower, "min_price": 1950, "max_price": 1950}
+    )
+    await storage.save_merged_property(anchor)
+    await storage.mark_notified(anchor.unique_id)
+    await storage.processing.save_unenriched_property(incoming)
+    async with storage._transaction() as conn:
+        await conn.execute(
+            """CREATE TRIGGER reject_alert BEFORE INSERT ON notification_deliveries
+               WHEN NEW.kind = 'price_drop'
+               BEGIN SELECT RAISE(ABORT, 'simulated alert failure'); END"""
+        )
+
+    async def merge():
+        return await consolidate_candidates(
+            Deduplicator(enable_cross_platform=True), [incoming], storage, {incoming.unique_id}
+        )
+
+    with pytest.raises(aiosqlite.IntegrityError, match="simulated alert failure"):
+        await merge()
+    assert await storage.get_property(incoming.unique_id) is not None
+    (retry_anchor,) = await storage.get_recent_properties_for_dedup()
+    assert retry_anchor.sources == anchor.sources
+    assert await storage.get_price_history(anchor.unique_id) == []
+    assert await storage.deliveries.pending() == []
+
+    async with storage._transaction() as conn:
+        await conn.execute("DROP TRIGGER reject_alert")
+    assert (await merge()).anchors_updated == 1
+    assert await storage.get_property(incoming.unique_id) is None
+    (revision,) = await storage.get_price_history(anchor.unique_id)
+    assert (revision["new_price"], revision["source"]) == (1950, "cross_platform")
+    assert len(await storage.deliveries.pending()) == 1
 
 
 async def test_full_postcode_match_leaves_an_outcode_only_anchor_independent(

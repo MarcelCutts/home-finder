@@ -140,6 +140,17 @@ async def test_delete_failure_rolls_back_membership_and_projection(
     assert await snapshot(storage) == before
 
 
+async def test_missing_anchor_cannot_retire_a_pending_home(storage, proposed_merge):
+    _, pending, combined = proposed_merge
+    before = await snapshot(storage)
+    with pytest.raises(MergeBlockedError) as error:
+        await storage.absorb_staging_properties(
+            "openrent:missing", combined, absorbed_ids=[pending.unique_id]
+        )
+    assert error.value.blockers == {"openrent:missing": ["missing_anchor"]}
+    assert await snapshot(storage) == before
+
+
 async def test_source_link_helper_cannot_bypass_established_history(storage, proposed_merge):
     anchor, pending, combined = proposed_merge
     await storage.save_merged_property(pending)
