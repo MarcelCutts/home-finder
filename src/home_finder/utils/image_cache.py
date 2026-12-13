@@ -1,11 +1,13 @@
 """Disk-based image cache for property images."""
 
 import hashlib
+import io
 import os
 import re
 import shutil
 import tempfile
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Final
 
@@ -14,6 +16,8 @@ from home_finder.logging import get_logger
 logger = get_logger(__name__)
 
 _IMAGE_CACHE_DIR: Final = "image_cache"
+_CACHE_HASH = re.compile(r"_([0-9a-f]{8})\.")
+_TEMP_SUFFIXES: Final = (".part", ".partial", ".tmp", ".temp")
 
 THUMBNAIL_PREFIX: Final = "thumb_"
 THUMBNAIL_MAX_DIM: Final = 480  # 2x retina for 240px cards / 240px map popups
@@ -70,12 +74,16 @@ def get_cache_dir(data_dir: str, unique_id: str) -> Path:
     return Path(data_dir) / _IMAGE_CACHE_DIR / safe_dir_name(unique_id)
 
 
+def _url_hash(url: str) -> str:
+    return hashlib.md5(url.encode()).hexdigest()[:8]
+
+
 def url_to_filename(url: str, image_type: str, index: int) -> str:
     """Deterministic filename from URL using MD5 hash prefix.
 
     E.g. "gallery_003_a1b2c3d4.jpg"
     """
-    url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
+    url_hash = _url_hash(url)
     # Guess extension from URL
     path = url.split("?")[0].lower()
     ext = "jpg"
@@ -86,22 +94,43 @@ def url_to_filename(url: str, image_type: str, index: int) -> str:
     return f"{image_type}_{index:03d}_{url_hash}.{ext}"
 
 
-def find_cached_file(data_dir: str, unique_id: str, url: str, image_type: str) -> Path | None:
-    """Find a cached image file by URL hash, regardless of index.
+def is_cached_asset(entry: Path | os.DirEntry[str]) -> bool:
+    """Only published files may be served, copied or used as image evidence."""
+    if entry.name.startswith(".") or entry.name.lower().endswith(_TEMP_SUFFIXES):
+        return False
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
 
-    Extracts the URL hash and globs for any file matching the pattern
-    ``{image_type}_*_{url_hash}.*``, so the result is independent of the
-    index that was used when the file was originally saved.
 
-    Returns:
-        Path to the cached file, or None if not found.
+def _find_cached_files(cache_dir: Path, image_type: str, hashes: set[str]) -> dict[str, Path]:
+    """Scan once for the requested hashes. A cache can change between calls.
+
+    Match ``{image_type}_*_{url_hash}.*`` regardless of index or extension.
+    Hidden staging files, incomplete downloads and other media types cannot
+    satisfy a request for an original.
     """
-    url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
-    cache_dir = get_cache_dir(data_dir, unique_id)
-    if not cache_dir.is_dir():
-        return None
-    matches = list(cache_dir.glob(f"{image_type}_*_{url_hash}.*"))
-    return matches[0] if matches else None
+    prefix = f"{image_type}_"
+    found: dict[str, Path] = {}
+    # A concurrent cache clear can remove the directory before or during the scan.
+    with suppress(OSError), os.scandir(cache_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            if not name.startswith(prefix) or not is_cached_asset(entry):
+                continue
+            for key in _CACHE_HASH.findall(name, len(prefix)):
+                if key in hashes:
+                    found.setdefault(key, cache_dir / name)
+            if len(found) == len(hashes):
+                break
+    return found
+
+
+def find_cached_file(data_dir: str, unique_id: str, url: str, image_type: str) -> Path | None:
+    """Find a cached image file by URL hash, regardless of index."""
+    key = _url_hash(url)
+    return _find_cached_files(get_cache_dir(data_dir, unique_id), image_type, {key}).get(key)
 
 
 def copy_cached_images(data_dir: str, from_id: str, to_id: str) -> int:
@@ -126,7 +155,7 @@ def copy_cached_images(data_dir: str, from_id: str, to_id: str) -> int:
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
     for src_file in src_dir.iterdir():
-        if not src_file.is_file() or src_file.name.startswith("."):
+        if not is_cached_asset(src_file):
             continue
         dst_file = dst_dir / src_file.name
         if dst_file.exists():
@@ -159,7 +188,10 @@ def is_property_cached(data_dir: str, unique_id: str) -> bool:
     cache_dir = get_cache_dir(data_dir, unique_id)
     if not cache_dir.is_dir():
         return False
-    return any(path.is_file() and not path.name.startswith(".") for path in cache_dir.iterdir())
+    return any(
+        path.name.startswith(("gallery_", "floorplan_")) and is_cached_asset(path)
+        for path in cache_dir.iterdir()
+    )
 
 
 def get_cached_image_path(
@@ -170,9 +202,19 @@ def get_cached_image_path(
 
 
 def save_image_bytes(path: Path, data: bytes) -> None:
-    """Write image bytes to disk, creating parent dirs as needed."""
+    """Publish the file only after writing and closing it on the same filesystem."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".download-", delete=False
+        ) as temp:
+            staged = Path(temp.name)
+            temp.write(data)
+        staged.replace(path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def clear_image_cache(data_dir: str, unique_id: str) -> None:
@@ -209,14 +251,12 @@ def gallery_cache_coverage(
     """
     effective_max = max_images - (1 if has_valid_floorplan else 0)
     expected = min(len(gallery_urls), effective_max)
-    if expected == 0:
+    if expected <= 0:
         return 0, 0
-    cached = sum(
-        1
-        for url in gallery_urls[:expected]
-        if find_cached_file(data_dir, unique_id, url, "gallery") is not None
-    )
-    return cached, expected
+    keys = [_url_hash(url) for url in gallery_urls[:expected]]
+    found = _find_cached_files(get_cache_dir(data_dir, unique_id), "gallery", set(keys))
+    # A repeated URL occupies a slot each time, regardless of duplicate files on disk.
+    return sum(key in found for key in keys), expected
 
 
 def read_image_bytes(path: Path) -> bytes | None:
@@ -249,7 +289,9 @@ def generate_thumbnail(original_path: Path, max_dim: int = THUMBNAIL_MAX_DIM) ->
             rgb = img.convert("RGB") if img.mode in ("RGBA", "P", "CMYK") else img
 
             rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-            rgb.save(thumb_path, "JPEG", quality=80)
+            buffer = io.BytesIO()
+            rgb.save(buffer, "JPEG", quality=80)
+            save_image_bytes(thumb_path, buffer.getvalue())
             return thumb_path
     except Exception:
         logger.warning(
@@ -286,7 +328,7 @@ def backfill_thumbnails(data_dir: str) -> tuple[int, int, int]:
         if not prop_dir.is_dir():
             continue
         for img_file in sorted(prop_dir.iterdir()):
-            if not img_file.name.startswith("gallery_") or not img_file.is_file():
+            if not img_file.name.startswith("gallery_") or not is_cached_asset(img_file):
                 continue
             if find_thumbnail(img_file) is not None:
                 skipped += 1

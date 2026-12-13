@@ -9,7 +9,7 @@ import random
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from PIL import Image, ImageChops, ImageDraw
@@ -40,12 +40,66 @@ from home_finder.utils.image_cache import (
 class TestEnrichMergedProperties:
     """Tests for enrich_merged_properties()."""
 
+    async def test_malformed_gallery_url_keeps_later_photos_and_declared_floorplan(
+        self, tmp_path: Path, make_merged_property: Callable[..., MergedProperty]
+    ) -> None:
+        merged = make_merged_property(sources=(PropertySource.RIGHTMOVE,))
+        first = "https://example.com/kitchen.jpg"
+        last = "https://example.com/living.jpg"
+        plan = "https://example.com/plan.jpg"
+        detail = DetailPageData(
+            gallery_urls=[first, "not a URL", last],
+            floorplan_url=plan,
+        )
+        fetcher = DetailFetcher()
+        with (
+            patch.object(fetcher, "fetch_detail_page", return_value=detail),
+            patch.object(fetcher, "download_image_bytes", return_value=_make_photo_bytes()) as get,
+        ):
+            result = await enrich_merged_properties([merged], fetcher, data_dir=str(tmp_path))
+
+        [enriched] = result.with_usable_media
+        assert [str(image.url) for image in enriched.images] == [first, last]
+        assert enriched.floorplan is not None and enriched.floorplan.is_source_floorplan
+        assert str(enriched.floorplan.url) == plan
+        assert get.await_args_list == [call(first), call(last), call(plan)]
+        assert get_cached_image_path(str(tmp_path), merged.unique_id, last, "gallery", 2).is_file()
+
+    async def test_malformed_floorplan_preserves_details_without_usable_media(
+        self, make_merged_property: Callable[..., MergedProperty]
+    ) -> None:
+        merged = make_merged_property(
+            sources=(PropertySource.RIGHTMOVE,), postcode="E8", latitude=None, longitude=None
+        )
+        detail = DetailPageData(
+            floorplan_url="not a URL",
+            description="Bright corner flat",
+            latitude=51.5465,
+            longitude=0.0,  # A coordinate on the meridian is valid.
+            postcode="E8 3RH",
+            floor_area_sqm=56.0,
+            floor_area_source="rightmove",
+        )
+        fetcher = DetailFetcher()
+        with patch.object(fetcher, "fetch_detail_page", return_value=detail):
+            result = await enrich_merged_properties([merged], fetcher)
+
+        [enriched] = result.without_usable_media
+        assert enriched.floorplan is None
+        assert enriched.canonical.description == detail.description
+        assert enriched.canonical.latitude == detail.latitude
+        assert enriched.canonical.longitude == detail.longitude
+        assert enriched.canonical.postcode == detail.postcode
+        assert enriched.floor_area_sqm == detail.floor_area_sqm
+        assert enriched.floor_area_source == detail.floor_area_source
+
     async def test_image_failure_retains_received_source_text(self, tmp_path, make_merged_property):
         merged = make_merged_property()
         detail = DetailPageData(
             description="Retain this evidence",
             features=["Gas hob"],
             gallery_urls=["https://example.com/fixture.jpg"],
+            floor_area_sqm=52.0,
         )
         async with DetailFetcher() as fetcher:
             with (
@@ -64,6 +118,7 @@ class TestEnrichMergedProperties:
         failed = result.without_usable_media[0]
         assert failed.descriptions[merged.canonical.source] == detail.description
         assert failed.source_text[merged.canonical.source].features == ("Gas hob",)
+        assert failed.floor_area_sqm == detail.floor_area_sqm
 
     async def test_populates_images_and_floorplan(
         self, make_merged_property: Callable[..., MergedProperty]

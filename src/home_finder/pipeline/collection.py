@@ -49,14 +49,12 @@ async def collect_listings(
 
     logger.info("pipeline_started", phase="scraping")
 
+    retained: dict[str, SourceListing] = {}
+
     async def retain_observations(properties: list[SourceListing]) -> None:
-        await storage.upsert_source_listings(properties)
-        # Update known prices even when the observation is outside criteria or
-        # the processing cap. Source capture alone never queues model inference.
-        for prop in properties:
-            await storage.detect_and_record_price_change(
-                prop.unique_id, prop.price_pcm, source=prop.source.value
-            )
+        # A later area may supply a newer receipt for the same listing.
+        await storage.record_search_observations(properties)
+        retained.update((prop.unique_id, prop) for prop in properties)
 
     all_properties, scraper_metrics = await scrape_all_platforms(
         min_price=criteria.min_price,
@@ -77,10 +75,12 @@ async def collect_listings(
     )
     if metrics_out is not None and scraper_metrics is not metrics_out:
         metrics_out[:] = scraper_metrics
-    # Also supports simple adapters/fakes that return selected observations
-    # directly. Real paginators return their latest values, so this is idempotent.
-    if all_properties:
-        await retain_observations(all_properties)
+    # Some adapters return selections without reporting all receipts. Never
+    # replay a selection over the newer facts already committed by a callback.
+    missing = [prop for prop in all_properties if prop.unique_id not in retained]
+    if missing:
+        await finish_before_cancelling(retain_observations(missing))
+    all_properties = [retained[prop.unique_id] for prop in all_properties]
     logger.info(
         "scraping_summary",
         total_found=len(all_properties),

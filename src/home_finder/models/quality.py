@@ -515,6 +515,31 @@ _QUALITY_SUB_MODEL_FIELDS: frozenset[str] = frozenset(
 )
 
 
+def decode_quality_section(value: Any) -> Any:
+    """Repair just one legacy sub-model object, leaving prose and other evidence alone."""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return value
+    try:
+        return json.loads(text)
+    except ValueError:
+        # Historical model output sometimes contains control characters or trailing commas.
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+        sanitized = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        try:
+            return json.loads(sanitized)
+        except ValueError:
+            from json_repair import loads as repair_loads
+
+            with contextlib.suppress(Exception):
+                parsed = repair_loads(sanitized)
+                if isinstance(parsed, dict):
+                    return parsed
+            return value
+
+
 class PropertyQualityAnalysis(_LenientLiteralModel):
     """Complete quality analysis of a property."""
 
@@ -566,33 +591,8 @@ class PropertyQualityAnalysis(_LenientLiteralModel):
         """
         if not isinstance(data, dict):
             return data
-        # Translation table: strip C0 control chars except tab/LF/CR
-        _ctrl_table = {i: None for i in range(32) if i not in (9, 10, 13)}
-        for key in _QUALITY_SUB_MODEL_FIELDS:
-            val = data.get(key)
-            if not isinstance(val, str):
-                continue
-            val = val.strip()
-            if not (val.startswith("{") and val.endswith("}")):
-                continue
-            try:
-                data[key] = json.loads(val)
-            except (json.JSONDecodeError, ValueError):
-                # Strip control characters (common LLM artifact), then
-                # fix trailing commas in historical sub-model objects.
-                cleaned = val.translate(_ctrl_table)
-                sanitized = re.sub(r",\s*([}\]])", r"\1", cleaned)
-                try:
-                    data[key] = json.loads(sanitized)
-                except (json.JSONDecodeError, ValueError):
-                    # Final fallback: parser-based repair (handles set-literal
-                    # syntax, missing colons, Python booleans, etc.)
-                    from json_repair import loads as repair_loads
-
-                    with contextlib.suppress(Exception):
-                        parsed = repair_loads(sanitized)
-                        if isinstance(parsed, dict):
-                            data[key] = parsed
+        for key in _QUALITY_SUB_MODEL_FIELDS.intersection(data):
+            data[key] = decode_quality_section(data[key])
         return data
 
     @field_validator("one_line", mode="before")

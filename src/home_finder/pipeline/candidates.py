@@ -60,8 +60,6 @@ async def prepare_candidates(
 
     t0 = time.monotonic()
     try:
-        # Scrape all platforms
-        t0 = time.monotonic()
         scrape_result = await collect_listings(
             settings,
             storage,
@@ -76,10 +74,6 @@ async def prepare_candidates(
         progress.observed_listing_count = max(
             len(all_properties), sum(m.properties_found for m in progress.scraper_metrics)
         )
-
-        # Record all scraped listings in source_listings
-        sl_count = await storage.upsert_source_listings(all_properties)
-        logger.info("source_listings_upserted", count=sl_count)
 
         # Criteria + location filters
         active_phase = "filtering_seconds"
@@ -106,9 +100,6 @@ async def prepare_candidates(
             count=len(merged_properties),
             by_source=count_by_source(merged_properties),
         )
-
-        # Detect price changes for already-known properties
-        await _detect_price_changes(merged_properties, storage)
 
         logger.info("pipeline_started", phase="new_property_filter")
         new_merged = await storage.filter_new_merged(merged_properties)
@@ -647,32 +638,6 @@ async def _consolidate_and_admit(
     return CandidateAdmission(
         analysis_candidates, anchors_updated, unmatched_count, len(analysis_candidates)
     )
-
-
-async def _detect_price_changes(
-    merged_list: list[PropertyAggregate],
-    storage: PropertyStorage,
-) -> None:
-    """Detect and record price changes for already-known properties.
-
-    Compares the scraped price against the DB price for each property.
-    Only records a change if the property exists in the DB with a different price.
-    """
-    drops = 0
-    increases = 0
-    for merged in merged_list:
-        change = await storage.detect_and_record_price_change(
-            merged.unique_id,
-            merged.canonical.price_pcm,
-            source=merged.canonical.source.value,
-        )
-        if change is not None:
-            if change < 0:
-                drops += 1
-            else:
-                increases += 1
-    if drops or increases:
-        logger.info("price_changes_detected", drops=drops, increases=increases)
 
 
 def _days_since(iso_str: str | None) -> int:

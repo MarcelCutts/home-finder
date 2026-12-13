@@ -72,6 +72,7 @@ def _make_test_property(
         postcode=postcode,
         latitude=lat,
         longitude=lon,
+        image_url=HttpUrl(f"https://lid.zoocdn.com/preview-{source_id}.jpg"),
         description=f"A lovely {bedrooms} bed flat in {area}.",
         first_seen=datetime(2025, 1, 15, 10, 30),
     )
@@ -610,6 +611,74 @@ class TestPropertyDetailBrowser:
 @pytest.mark.browser
 class TestMapViewBrowser:
     """Test dashboard map view."""
+
+    @pytest.mark.parametrize("off_page", [False, True])
+    def test_popup_uses_card_image_only_when_opened(self, page, off_page):
+        requests = []
+        page.on("request", lambda req: requests.append(req.url))
+        page.goto("/?area=E5")
+        card = page.locator(".property-card")
+        card_src = card.locator("img.card-image").get_attribute("src")
+        if off_page:
+            # Keep the marker but simulate a card on a different page.
+            card.evaluate("el => el.remove()")
+        page.get_by_role("button", name="Map view", exact=True).click()
+        marker = page.locator('.price-pill[data-property-id="openrent:1003"]')
+        expect(marker).to_be_visible()
+        assert not any(url.endswith("/card") for url in requests)
+        marker.click()
+        expect(page.locator(".map-popup-img")).to_have_attribute("src", card_src)
+        assert sum(url.endswith("/card") for url in requests) == int(off_page)
+        assert "https://lid.zoocdn.com/preview-1003.jpg" not in requests
+
+    def test_popup_falls_back_if_the_cached_thumbnail_disappeared(self, page):
+        page.goto("/?area=E5")
+        page.locator("img.card-image").evaluate("el => el.src = '/images/openrent_1003/gone.jpg'")
+        page.get_by_role("button", name="Map view", exact=True).click()
+        page.locator('.price-pill[data-property-id="openrent:1003"]').click()
+        expect(page.locator(".map-popup-img")).to_have_attribute(
+            "src", "https://lid.zoocdn.com/preview-1003.jpg"
+        )
+
+    @pytest.mark.parametrize("view", ["map", "split"])
+    def test_dismissed_pin_ignores_late_card_failure(self, page, view):
+        page.goto("/?area=E5")
+        page.locator(".property-card").evaluate("el => el.remove()")
+        page.locator(f'button[data-view="{view}"]').click()
+
+        # Dismiss the pin while its request is outstanding. A late error
+        # must not redirect the owner away from the dashboard.
+        def fail_after_dismissal(route):
+            if view == "map":
+                page.locator(".leaflet-popup-close-button").click()
+            else:
+                page.locator(".pinned-card-dismiss").click()
+            route.fulfill(status=404)
+
+        page.route("**/card", fail_after_dismissal)
+        with page.expect_response("**/card", timeout=5000) as response:
+            page.locator('.price-pill[data-property-id="openrent:1003"]').click()
+        assert response.value.status == 404
+        expect(page.locator(".pinned-card")).to_have_count(0)
+        expect(page).to_have_url(re.compile(r"/\?area=E5$"))
+
+    def test_pinned_card_updates_interest_once(self, page):
+        page.goto("/?area=E5")
+        page.locator(".property-card").evaluate("el => el.remove()")
+        page.locator("button[data-view='split']").click()
+        page.locator('.price-pill[data-property-id="openrent:1003"]').click()
+        card = page.locator(".pinned-card article")
+        requests = []
+        page.on("request", lambda r: requests.append(r.url) if r.method == "PATCH" else None)
+        try:
+            card.get_by_role("button", name="Mark interested", exact=True).click(timeout=5000)
+            expect(card).to_have_attribute("data-status", "interested")
+            assert len(requests) == 1
+        finally:
+            page.goto("/property/openrent:1003")
+            page.locator(".status-selector-trigger").click()
+            page.get_by_role("menuitem", name="New", exact=True).click()
+            expect(page.locator(".status-selector-trigger")).to_contain_text("New")
 
     def test_map_toggle(self, page):
         page.goto("/")

@@ -9,13 +9,14 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from home_finder.db.image_ops import load_property_images
 from home_finder.db.row_mappers import row_to_merged_property
 from home_finder.filters.notification_policy import (
     select_discovery,
     select_price_drop,
     stopped_reason,
 )
-from home_finder.models import PropertyImage, PropertyQualityAnalysis
+from home_finder.models import PropertyQualityAnalysis
 from home_finder.models.delivery import DeliveryPlan, DiscoverySnapshot, UnfinishedDeliveryState
 from home_finder.models.notifications import TRACKED_USER_STATUSES, NotificationPolicy
 
@@ -26,21 +27,56 @@ class DeliveryStateError(ValueError):
     """No safe automatic transition exists for this delivery."""
 
 
+async def _project_suppressed_discovery(conn: aiosqlite.Connection, uid: str) -> None:
+    """Only a stopped discovery can move a pending or failed home to dashboard-only."""
+    await conn.execute(
+        """UPDATE properties SET notification_status='dashboard_only'
+           WHERE unique_id=? AND notification_status IN ('pending','failed')
+             AND EXISTS (SELECT 1 FROM notification_deliveries
+                         WHERE event_key=? AND state='suppressed')""",
+        (uid, f"discovery:{uid}"),
+    )
+
+
+async def suppress_stopped_deliveries(conn: aiosqlite.Connection, uid: str) -> None:
+    """Stop known unsent alerts in the same transaction as a personal or market change.
+
+    A home can reopen before the next runner starts. Retain the stop on each event
+    without clearing receipts, recipient cooldowns or unresolved sends.
+    """
+    async with conn.execute(
+        "SELECT user_status,is_off_market FROM properties WHERE unique_id=?", (uid,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return
+    reason = stopped_reason(row["user_status"], bool(row["is_off_market"]))
+    if reason is None:
+        return
+    # A later reopen cannot undo the stop. Keep the dispatch state and any
+    # uncertainty intact until a receipt, refusal or reconciliation arrives.
+    await conn.execute(
+        """UPDATE notification_deliveries SET stop_reason=?
+           WHERE property_id=? AND state IN ('sending','uncertain') AND stop_reason IS NULL""",
+        (reason, uid),
+    )
+    stopped = await conn.execute(
+        """UPDATE notification_deliveries SET state='suppressed',reason=?,
+               updated_at=CURRENT_TIMESTAMP
+           WHERE property_id=? AND state IN ('queued','ready','waiting','blocked')""",
+        (reason, uid),
+    )
+    if stopped.rowcount:
+        await _project_suppressed_discovery(conn, uid)
+
+
 async def discovery_snapshot(conn: aiosqlite.Connection, uid: str) -> str:
     async with conn.execute("SELECT * FROM properties WHERE unique_id=?", (uid,)) as cur:
         row = await cur.fetchone()
     if row is None:
         raise DeliveryStateError("Missing property")
 
-    async def images(property_id: str) -> list[PropertyImage]:
-        async with conn.execute(
-            """SELECT source,url,image_type,floorplan_origin FROM property_images
-               WHERE property_unique_id=? ORDER BY image_type,id""",
-            (property_id,),
-        ) as cur:
-            return [PropertyImage.model_validate(dict(r)) for r in await cur.fetchall()]
-
-    merged = await row_to_merged_property(row, get_property_images=images)
+    merged = row_to_merged_property(row, images=await load_property_images(conn, uid))
     async with conn.execute(
         "SELECT analysis_json FROM quality_analyses WHERE property_unique_id=?", (uid,)
     ) as cur:
@@ -113,16 +149,15 @@ async def enqueue_discovery(
     else:
         state = existing["state"]
     if state == "suppressed":
-        await conn.execute(
-            """UPDATE properties SET notification_status='dashboard_only'
-               WHERE unique_id=? AND notification_status IN ('pending','failed')""",
-            (uid,),
-        )
+        await _project_suppressed_discovery(conn, uid)
 
 
 async def _price_context(conn: aiosqlite.Connection, uid: str) -> aiosqlite.Row | None:
     async with conn.execute(
-        """SELECT p.*, (p.notification_status='sent' OR EXISTS (
+        """SELECT p.title,p.postcode,p.first_seen,p.user_status,p.is_off_market,
+           (SELECT MAX(id) FROM price_history WHERE property_unique_id=p.unique_id)
+               AS latest_price_id,
+           (p.notification_status='sent' OR EXISTS (
                SELECT 1 FROM notification_deliveries d
                WHERE d.event_key='discovery:'||p.unique_id AND d.snapshot_json IS NOT NULL
                  AND d.state NOT IN ('review','suppressed')
@@ -319,24 +354,32 @@ class DeliveryRepository:
 
     async def _suppress_if_stopped(self, conn: aiosqlite.Connection, key: str) -> bool:
         async with conn.execute(
-            """SELECT property_id,kind FROM notification_deliveries WHERE event_key=?
-               AND state IN ('queued','ready','waiting','blocked')""",
+            """SELECT d.property_id,d.kind,d.price_history_id,d.stop_reason,
+                      p.user_status,p.is_off_market
+               FROM notification_deliveries d JOIN properties p ON p.unique_id=d.property_id
+               WHERE d.event_key=? AND d.state IN ('queued','ready','waiting','blocked')""",
             (key,),
         ) as cur:
             delivery = await cur.fetchone()
         if delivery is None:
             return False
-        row = await _price_context(conn, delivery["property_id"])
-        if row is None:
-            return False
-        reason = stopped_reason(row["user_status"], bool(row["is_off_market"]))
-        if delivery["kind"] == "price_drop":
-            decision = select_price_drop(
-                user_status=row["user_status"],
-                is_off_market=bool(row["is_off_market"]),
-                has_discovery_interest=bool(row["has_discovery_interest"]),
-            )
-            reason = decision.reason if decision.disposition == "dashboard_only" else None
+        reason: str | None = delivery["stop_reason"]
+        if reason is None and delivery["kind"] == "discovery":
+            reason = stopped_reason(delivery["user_status"], bool(delivery["is_off_market"]))
+        elif reason is None:
+            row = await _price_context(conn, delivery["property_id"])
+            if row is None:
+                return False
+            # A newer revision can arrive while the old request is in flight.
+            if delivery["price_history_id"] != row["latest_price_id"]:
+                reason = "superseded_price"
+            else:
+                decision = select_price_drop(
+                    user_status=row["user_status"],
+                    is_off_market=bool(row["is_off_market"]),
+                    has_discovery_interest=bool(row["has_discovery_interest"]),
+                )
+                reason = decision.reason if decision.disposition == "dashboard_only" else None
         if reason is None:
             return False
         # Suppression stops this alert, but Telegram's saved delay still gates
@@ -347,11 +390,7 @@ class DeliveryRepository:
             (reason, key),
         )
         if delivery["kind"] == "discovery":
-            await conn.execute(
-                """UPDATE properties SET notification_status='dashboard_only'
-                   WHERE unique_id=? AND notification_status IN ('pending','failed')""",
-                (delivery["property_id"],),
-            )
+            await _project_suppressed_discovery(conn, delivery["property_id"])
         return True
 
     async def fail(
@@ -381,6 +420,9 @@ class DeliveryRepository:
                          AND notification_status='pending'""",
                     (key,),
                 )
+            if state != "uncertain":
+                # A stop while sending takes effect once non-delivery is known.
+                await self._suppress_if_stopped(conn, key)
 
     async def defer(self, key: str, reason: str, *, blocked: bool = False) -> None:
         """Record a pre-dispatch problem without altering any in-flight outcome."""
@@ -433,20 +475,22 @@ class DeliveryRepository:
             state=?,reason=NULL,retry_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE event_key=?""",
             (json.dumps(receipts), index + 1, "complete" if complete else "ready", key),
         )
-        if complete:
-            if row["kind"] == "discovery":
-                await conn.execute(
-                    """UPDATE properties SET notification_status='sent',notified_at=?
-                    WHERE unique_id=? AND notification_status IN ('pending','failed')""",
-                    (self._clock().isoformat(), row["property_id"]),
-                )
-            else:
-                # Completing an older alert cannot consume a newer price revision.
-                await conn.execute(
-                    """UPDATE properties SET price_drop_notified=1 WHERE unique_id=?
-                    AND ?=(SELECT MAX(id) FROM price_history WHERE property_unique_id=?)""",
-                    (row["property_id"], row["price_history_id"], row["property_id"]),
-                )
+        if not complete:
+            # A stop during this request applies to the remaining parts only.
+            await self._suppress_if_stopped(conn, key)
+        elif row["kind"] == "discovery":
+            await conn.execute(
+                """UPDATE properties SET notification_status='sent',notified_at=?
+                WHERE unique_id=? AND notification_status IN ('pending','failed')""",
+                (self._clock().isoformat(), row["property_id"]),
+            )
+        else:
+            # Completing an older alert cannot consume a newer price revision.
+            await conn.execute(
+                """UPDATE properties SET price_drop_notified=1 WHERE unique_id=?
+                AND ?=(SELECT MAX(id) FROM price_history WHERE property_unique_id=?)""",
+                (row["property_id"], row["price_history_id"], row["property_id"]),
+            )
 
     @staticmethod
     def plan(row: dict[str, Any]) -> DeliveryPlan:
@@ -490,15 +534,18 @@ class DeliveryRepository:
                     reason='operator_suppressed',updated_at=CURRENT_TIMESTAMP WHERE event_key=?""",
                     (key,),
                 )
+                if row["kind"] == "discovery":
+                    await _project_suppressed_discovery(conn, row["property_id"])
             else:
                 snapshot = row["snapshot_json"]
                 if snapshot is None and row["kind"] == "discovery":
                     snapshot = await discovery_snapshot(conn, row["property_id"])
                 await conn.execute(
                     """UPDATE notification_deliveries SET state=?,snapshot_json=?,
-                    reason=NULL,retry_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE event_key=?""",
+                    reason=NULL,updated_at=CURRENT_TIMESTAMP WHERE event_key=?""",
                     ("ready" if row["plan_json"] else "queued", snapshot, key),
                 )
+                await self._suppress_if_stopped(conn, key)
             await conn.execute(
                 "UPDATE notification_deliveries SET resolution_ref=? WHERE event_key=?",
                 (evidence_ref, key),

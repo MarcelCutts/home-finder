@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Protocol, TypedDict
+from typing import Any, TypedDict
 
 import aiosqlite
-from pydantic import HttpUrl
+from pydantic import HttpUrl, ValidationError
 
-from home_finder.db.listing_text import text_from_property_row, text_from_source_row
+from home_finder.db.listing_projection import (
+    SourceMembership,
+    projected_price_range,
+    text_from_property_row,
+    text_from_source_row,
+)
+from home_finder.logging import get_logger
 from home_finder.models import (
     ListingTextEvidence,
     MergedProperty,
@@ -23,13 +29,7 @@ from home_finder.models import (
 )
 from home_finder.models.listing_text import merge_listing_text
 
-
-class ImageReader(Protocol):
-    """Image loader that can explicitly join an existing database scope."""
-
-    async def __call__(
-        self, unique_id: str, *, _conn: aiosqlite.Connection | None = None
-    ) -> list[PropertyImage]: ...
+logger = get_logger(__name__)
 
 
 class PropertyListItem(TypedDict, total=False):
@@ -74,8 +74,9 @@ class PropertyListItem(TypedDict, total=False):
     one_line: str | None
     epc_rating: str | None
     epc_unverified: bool
-    # Analysis JSON for fit_score computation in routes
+    # Keep the original JSON alongside the validated object used by the dashboard.
     analysis_json: str | None
+    quality_analysis: PropertyQualityAnalysis | None
     # User status (Ticket 7)
     user_status: str | None
     # Price history (Ticket 10)
@@ -92,12 +93,11 @@ class PropertyListItem(TypedDict, total=False):
 class PropertyDetailItem(PropertyListItem, total=False):
     """Shape of dicts returned by get_property_detail.
 
-    Extends PropertyListItem with images and parsed quality analysis.
+    Extends PropertyListItem with images and retained listing evidence.
     """
 
     description: str | None
     ward: str | None
-    quality_analysis: PropertyQualityAnalysis | None
     analysed_at: str | None
     gallery_images: list[PropertyImage]
     floorplan_images: list[PropertyImage]
@@ -143,6 +143,11 @@ def row_to_property(row: aiosqlite.Row) -> Property:
     available_from = (
         datetime.fromisoformat(row["available_from"]) if row["available_from"] else None
     )
+    try:
+        preview = HttpUrl(row["image_url"]) if row["image_url"] else None
+    except ValidationError:
+        logger.warning("stored_preview_skipped", property_id=row["unique_id"])
+        preview = None
     return Property(
         source=PropertySource(row["source"]),
         source_id=row["source_id"],
@@ -155,105 +160,42 @@ def row_to_property(row: aiosqlite.Row) -> Property:
         latitude=row["latitude"],
         longitude=row["longitude"],
         description=row["description"],
-        image_url=row["image_url"] if row["image_url"] else None,
+        image_url=preview,
         available_from=available_from,
         first_seen=first_seen,
     )
 
 
-async def row_to_merged_property(
+def row_to_merged_property(
     row: aiosqlite.Row,
     *,
-    source_listings: list[Any] | None = None,
-    load_images: bool = True,
-    get_property_images: (Callable[[str], Coroutine[Any, Any, list[PropertyImage]]] | None) = None,
+    source_listings: Sequence[aiosqlite.Row] | None = None,
+    images: Sequence[PropertyImage] = (),
 ) -> MergedProperty:
-    """Convert a database row to a MergedProperty.
+    """Reconstruct a home from one snapshot without issuing any queries.
 
-    When *source_listings* rows are provided, multi-source data (sources,
-    URLs, descriptions, price range) is built from the normalised
-    source_listings table instead of parsing JSON columns.  Falls back to
-    JSON when *source_listings* is ``None`` or empty (backward compat).
-
-    Callers that pass *source_listings* (preferred, normalised path):
-      - ``PropertyStorage.get_recent_properties_for_dedup()`` — batch-loads
-        source_listings and passes them per-property.
-
-    Callers that rely on JSON fallback (backward compat):
-      - ``PipelineRepo.get_unenriched_properties()``
-      - ``PipelineRepo.get_pending_analysis_retries()``
-      - ``PipelineRepo.get_reanalysis_queue()``
-      - ``WebQueryRepo.get_property_detail()`` (via web queries)
-
-    The JSON fallback is kept for callers where source_listings aren't
-    batch-loaded.  Both paths produce equivalent results as long as
-    ``update_merged_sources()`` keeps the JSON caches in sync.
-
-    Args:
-        row: Database row from the properties table.
-        source_listings: Optional list of source_listings rows for this
-            property (keyed by ``merged_id``).  When provided, overrides
-            the JSON-based reconstruction.
-        load_images: Whether to load images from property_images table.
-        get_property_images: Async callable to fetch images; required when load_images=True.
-
-    Returns:
-        Reconstructed MergedProperty.
+    Deduplication supplies linked source rows. Other readers use the stored
+    projection, including legacy rows without normalized memberships.
     """
     prop = row_to_property(row)
 
-    sources_list: list[PropertySource] = []
-    source_urls: dict[PropertySource, HttpUrl] = {}
-    descriptions: dict[PropertySource, str] = {}
-
+    declared = SourceMembership.from_row(row)
+    membership = declared
     if source_listings:
-        # Build from normalised source_listings rows (deduplicate by source)
-        seen_sources: set[PropertySource] = set()
-        for sl in source_listings:
-            src = PropertySource(sl["source"])
-            if src not in seen_sources:
-                sources_list.append(src)
-                seen_sources.add(src)
-            source_urls[src] = HttpUrl(sl["url"])
-            if sl["description"]:
-                descriptions[src] = sl["description"]
-        prices = [sl["price_pcm"] for sl in source_listings]
-        min_price = min(prices) if prices else prop.price_pcm
-        max_price = max(prices) if prices else prop.price_pcm
+        membership = declared.with_listings(source_listings)
+        min_price, max_price = projected_price_range(
+            row, source_listings, prop.price_pcm, declared=declared
+        )
     else:
-        # Fall back to JSON parsing (backward compat, deduplicate)
-        if row["sources"]:
-            for s in dict.fromkeys(json.loads(row["sources"])):
-                sources_list.append(PropertySource(s))
-        else:
-            sources_list.append(prop.source)
-
-        if row["source_urls"]:
-            for s, url in json.loads(row["source_urls"]).items():
-                source_urls[PropertySource(s)] = HttpUrl(url)
-        else:
-            source_urls[prop.source] = prop.url
-
-        if row["descriptions_json"]:
-            for s, desc in json.loads(row["descriptions_json"]).items():
-                descriptions[PropertySource(s)] = desc
-
         min_price = row["min_price"] if row["min_price"] is not None else prop.price_pcm
         max_price = row["max_price"] if row["max_price"] is not None else prop.price_pcm
 
-    gallery: tuple[PropertyImage, ...] = ()
-    floorplan_img: PropertyImage | None = None
-    if load_images:
-        if get_property_images is None:
-            msg = "get_property_images is required when load_images=True"
-            raise ValueError(msg)
-        images = await get_property_images(prop.unique_id)
-        gallery = tuple(img for img in images if img.image_type == "gallery")
-        floorplan_img = max(
-            (img for img in images if img.image_type == "floorplan"),
-            key=lambda img: img.is_source_floorplan,
-            default=None,
-        )
+    gallery = tuple(img for img in images if img.image_type == "gallery")
+    floorplan_img = max(
+        (img for img in images if img.image_type == "floorplan"),
+        key=lambda img: img.is_source_floorplan,
+        default=None,
+    )
 
     # Defensive access for pre-migration rows
     floor_area_sqm: float | None = None
@@ -281,8 +223,8 @@ async def row_to_merged_property(
 
     return MergedProperty(
         canonical=prop,
-        sources=tuple(sources_list),
-        source_urls=source_urls,
+        sources=tuple(PropertySource(name) for name in membership.sources),
+        source_urls={PropertySource(key): HttpUrl(url) for key, url in membership.urls.items()},
         images=gallery,
         floorplan=floorplan_img,
         min_price=min_price,

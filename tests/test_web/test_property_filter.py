@@ -55,6 +55,14 @@ class TestPropertyFilterValidation:
         assert f.min_price == 1000
         assert f.max_price == 3000
 
+    def test_oversized_prices_are_invalid_filters(self) -> None:
+        filters = PropertyFilter.model_validate({"min_price": str(2**63), "max_price": -(2**64)})
+        assert filters.min_price is filters.max_price is None
+
+    def test_repeated_identical_tags_collapse_without_reordering_other_tags(self) -> None:
+        filters = PropertyFilter(tags=["Gas hob", "Washing machine"] * 1000)
+        assert filters.tags == ["Gas hob", "Washing machine"]
+
     def test_bedrooms_clamped(self) -> None:
         assert PropertyFilter(bedrooms="0").bedrooms == 0  # type: ignore[arg-type]
         assert PropertyFilter(bedrooms="-1").bedrooms == 0  # type: ignore[arg-type]

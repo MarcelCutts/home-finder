@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import imagehash
+import pytest
 from PIL import Image
 from pydantic import HttpUrl
 
@@ -73,6 +74,24 @@ class TestHashesMatch:
 
     def test_invalid_hash_string_returns_false(self) -> None:
         assert not hashes_match("not_a_hash", "also_not")
+
+    @pytest.mark.parametrize("size", [3, 4, 7, 8, 16])
+    def test_matches_imagehash_distance_for_square_hashes(self, size: int) -> None:
+        # Odd side lengths require padding in their hexadecimal representation.
+        width = (size * size + 3) // 4
+        bits = 1 << (size * size - 1)
+        digest = f"{bits:0{width}X}"
+        for distance in range(size * size + 1):
+            other = f"{bits ^ ((1 << distance) - 1):0{width}x}"
+            reference = imagehash.hex_to_hash(digest) - imagehash.hex_to_hash(other)
+            assert hashes_match(digest, other) == (reference <= HASH_DISTANCE_THRESHOLD)
+
+    def test_equal_values_with_different_sizes_do_not_match(self) -> None:
+        assert not hashes_match("0" * 16, "0" * 9)
+
+    @pytest.mark.parametrize("invalid", ["00", "fff", "0xff", "0_00", " 000", "+000", "-000"])
+    def test_malformed_hash_cannot_match_itself(self, invalid: str) -> None:
+        assert not hashes_match(invalid, invalid)
 
 
 class TestFetchAndHashImage:
@@ -392,6 +411,23 @@ class TestCountGalleryHashMatches:
         """Same hash in gallery1 twice should only match once against gallery2."""
         h = "a" * 16
         assert count_gallery_hash_matches([h, h], [h]) == 1
+        assert count_gallery_hash_matches([h, h], [h, h]) == 2
+
+    def test_first_eligible_hash_is_consumed_in_gallery_order(self) -> None:
+        # The first photo can use either match. The second can only use low.
+        first = "0000000000000000"
+        low = "00000000000000ff"
+        high = "ff00000000000000"
+        assert count_gallery_hash_matches([first, low], [low, high]) == 1
+        assert count_gallery_hash_matches([first, low], [high, low]) == 2
+
+    def test_invalid_and_different_sized_hashes_are_skipped(self) -> None:
+        assert (
+            count_gallery_hash_matches(
+                ["invalid", "0" * 16, "0" * 9], ["0" * 4, "invalid", "0" * 9]
+            )
+            == 1
+        )
 
 
 class TestFetchAndHashImageSVG:

@@ -52,9 +52,10 @@ after a merge, since persistence can normalize the original input.
 For notification lifecycle tests, keep the real planner and delivery repository
 and fake the Bot API using `support/delivery.py`. Callback
 invocation, selection eligibility, and confirmed delivery are separate events.
-Assert suppression reasons or receipts as appropriate. The legacy
-`notification_deferred` diagnostic also covers suppressed deliveries; its metadata
-and the durable delivery row identify the actual state.
+Assert suppression reasons or receipts as appropriate. The live callback records
+`notification_suppressed` for stopped discoveries and `notification_deferred` for
+other unsent work. Older runs used the latter event for both. Read the delivery
+row for the recorded decision and any acknowledged parts.
 
 Synthetic stage summaries and callback fakes remain useful for narrow accounting
 tests. Name that boundary explicitly. Private access can also be useful when the
@@ -66,6 +67,11 @@ Put reusable builders and fakes in `support/`, with dependencies on application
 code or other support modules. Test modules should not provide helpers to other
 tests. Keep resource fixtures in the nearest relevant `conftest.py`, and keep the
 values that distinguish a scenario visible in the test itself.
+
+Use `async with PropertyStorage(...)` or a fixture that closes its storage.
+The test harness checks for new SQLite workers after each non-browser test
+and warns about leaked connections. Reopen a temporary file to
+verify that state survives a restart.
 
 Split modules by responsibility. Matching tests separate grouping rules, canonical
 selection, and image evidence. A multi-step restart scenario can legitimately be

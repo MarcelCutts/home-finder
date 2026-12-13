@@ -215,7 +215,31 @@ async def test_missing_cache_defers_without_attempt_or_delivery_then_recovers(
     assert cache.await_count == 2
 
 
-@pytest.mark.parametrize("failure", ["exception", "incomplete", "timeout"])
+async def test_provider_deadline_does_not_cover_failure_persistence(
+    storage, settings, boundaries, make_merged_property
+):
+    _, quality, _ = boundaries
+    quality.analyze_single_merged.side_effect = TimeoutError("provider")
+    settings = settings.model_copy(update={"property_analysis_timeout": 0.02})
+    pending = make_merged_property(images=gallery())
+    await storage.processing.save_pre_analysis_properties([pending], {})
+    record = storage.processing.record_analysis_failure
+
+    async def slow_return(uid):
+        result = await record(uid)
+        # A committed failure may still be awaiting acknowledgement from SQLite.
+        await asyncio.sleep(0.05)
+        return result
+
+    with patch.object(storage.processing, "record_analysis_failure", side_effect=slow_return):
+        summary = await process_initial_assessments(
+            CandidateBatch(), settings, storage, AsyncMock()
+        )
+    assert summary.failed == quality.analyze_single_merged.await_count == 1
+    assert (await storage.web.get_property_detail(pending.unique_id))["analysis_attempts"] == 1
+
+
+@pytest.mark.parametrize("failure", ["exception", "incomplete", "timeout", "provider_timeout"])
 async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
     storage, settings, boundaries, make_merged_property, make_quality_analysis, failure
 ):
@@ -224,6 +248,8 @@ async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
     await storage.processing.save_pre_analysis_properties([pending], {})
     if failure == "exception":
         quality.analyze_single_merged.side_effect = RuntimeError("fixture failure")
+    elif failure == "provider_timeout":
+        quality.analyze_single_merged.side_effect = TimeoutError("inner timeout")
     elif failure == "incomplete":
         qa = make_quality_analysis().model_copy(update={"overall_rating": None})
         quality.analyze_single_merged.side_effect = lambda m, **kw: (m, qa)
@@ -236,8 +262,10 @@ async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
 
         quality.analyze_single_merged.side_effect = wait
 
-    for _ in range(4):
+    for expected_attempts in (1, 2, 3, 3):
         await _run_pipeline_with_storage(settings, storage)
+        detail = await storage.web.get_property_detail(pending.unique_id)
+        assert detail["analysis_attempts"] == expected_attempts
     assert quality.analyze_single_merged.await_count == 3
     assert not await storage.processing.get_pending_analysis_properties()
     assert (
@@ -381,24 +409,35 @@ async def test_failed_reanalysis_keeps_request_and_previous_analysis(
     ]
 
 
+@pytest.mark.parametrize(
+    ("retry_count", "fresh_count", "cap", "selected"),
+    [
+        (3, 3, 2, "rf"),
+        (4, 4, 5, "rfrfr"),
+        (1, 5, 5, "rffff"),
+        (5, 1, 5, "rfrrr"),
+        (2, 1, 5, "rfr"),
+        (3, 1, 1, "r"),
+    ],
+)
 async def test_retries_and_fresh_discovery_share_initial_analysis_slots(
-    storage, settings, boundaries, make_merged_property
+    storage, settings, boundaries, make_merged_property, retry_count, fresh_count, cap, selected
 ):
-    settings.max_initial_analyses_per_run = 2
+    settings.max_initial_analyses_per_run = cap
+    settings.quality_concurrency = 1
     _, quality, _ = boundaries
-    retries = [make_merged_property() for _ in range(3)]
-    fresh = [make_merged_property() for _ in range(3)]
+    retries = [make_merged_property() for _ in range(retry_count)]
+    fresh = [make_merged_property() for _ in range(fresh_count)]
     await storage.processing.save_pre_analysis_properties(retries, {})
     assessment = await process_initial_assessments(
         CandidateBatch(candidates=fresh), settings, storage, AsyncMock()
     )
-    processed, _ = assessment.processed_count, assessment.token_usage
-    assert processed == 2
-    assert {c.args[0].unique_id for c in quality.analyze_single_merged.await_args_list} == {
-        retries[0].unique_id,
-        fresh[0].unique_id,
-    }
-    assert len(await storage.processing.get_pending_analysis_properties()) == 4
+    queues = {"r": iter(retries), "f": iter(fresh)}
+    expected = [next(queues[kind]).unique_id for kind in selected]
+    assert [c.args[0].unique_id for c in quality.analyze_single_merged.await_args_list] == expected
+    assert assessment.processed_count == len(selected)
+    assert assessment.deferred == retry_count + fresh_count - len(selected)
+    assert len(await storage.processing.get_pending_analysis_properties()) == assessment.deferred
 
 
 async def test_missing_notification_images_are_not_marked_sent(storage, make_merged_property):

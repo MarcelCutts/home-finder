@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
 from typing import Any, Literal
 
 import aiosqlite
 
 from home_finder.db.delivery import enqueue_discovery
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
-from home_finder.db.image_ops import upsert_property_images
-from home_finder.db.listing_text import persist_merged_text
+from home_finder.db.image_ops import load_images_by_property, upsert_property_images
+from home_finder.db.listing_projection import persist_merged_text
 from home_finder.db.merge_safety import MergeBlockedError, ensure_canonical_source_owner
 from home_finder.db.row_mappers import (
-    ImageReader,
     build_merged_insert_columns,
     row_to_merged_property,
 )
-from home_finder.db.source_listing_ops import link_source_listings_by_url
+from home_finder.db.source_listing_ops import link_canonical_listing, link_source_listings_by_url
+from home_finder.db.sql import PROPERTY_OUTCODE_SQL, id_batches
 from home_finder.logging import get_logger
 from home_finder.models import (
     MergedProperty,
@@ -62,18 +62,24 @@ class PersistenceResult:
     refused: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class AssessmentBatch:
+    """Selected homes and eligible count from one consistent read."""
+
+    properties: list[MergedProperty]
+    total: int
+
+
 class ProcessingRepository:
     """Persist prepared evidence and transition enrichment/assessment work."""
 
     def __init__(
         self,
         read_connection: Callable[[], AbstractAsyncContextManager[aiosqlite.Connection]],
-        get_property_images: ImageReader,
         save_quality_analysis: Callable[..., Coroutine[Any, Any, None]],
         transaction: Callable[[], AbstractAsyncContextManager[aiosqlite.Connection]],
     ) -> None:
         self._read_connection = read_connection
-        self._get_property_images = get_property_images
         self._save_quality_analysis = save_quality_analysis
         self._transaction = transaction
 
@@ -146,41 +152,7 @@ class ProcessingRepository:
                 values,
             )
 
-            # Keep source_listings in sync
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    last_seen = excluded.last_seen,
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
-
+            await link_canonical_listing(conn, prop)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(
                 conn, prop.unique_id, merged.source_urls, absorb_pending=True
@@ -246,41 +218,8 @@ class ProcessingRepository:
             """,
                 [*values, int(attempted)],
             )
-            # Keep source_listings in sync
             prop = merged.canonical
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    last_seen = excluded.last_seen,
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
+            await link_canonical_listing(conn, prop)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(conn, prop.unique_id, merged.source_urls)
             await persist_merged_text(conn, merged)
@@ -307,7 +246,7 @@ class ProcessingRepository:
             )
             rows = await cursor.fetchall()
 
-            results = [await row_to_merged_property(row, load_images=False) for row in rows]
+            results = [row_to_merged_property(row) for row in rows]
 
             logger.info("loaded_unenriched_properties", count=len(results))
             return results
@@ -470,46 +409,7 @@ class ProcessingRepository:
                 values,
             )
 
-            # Keep source_listings in sync
-            now = datetime.now(UTC).isoformat()
-            await conn.execute(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen,
-                    last_seen, merged_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    price_pcm = excluded.price_pcm,
-                    title = excluded.title,
-                    last_seen = excluded.last_seen,
-                    latitude = COALESCE(excluded.latitude, latitude),
-                    longitude = COALESCE(excluded.longitude, longitude),
-                    postcode = COALESCE(excluded.postcode, postcode),
-                    merged_id = COALESCE(excluded.merged_id, merged_id)
-                """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    prop.unique_id,
-                ),
-            )
-
+            await link_canonical_listing(conn, prop, refresh_details=True)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(
                 conn, prop.unique_id, merged.source_urls, absorb_pending=True
@@ -522,57 +422,55 @@ class ProcessingRepository:
                 images.append(merged.floorplan)
             await upsert_property_images(conn, prop.unique_id, images)
 
-    async def get_pending_analysis_properties(
-        self,
-        *,
-        exclude_ids: set[str] | None = None,
-    ) -> list[MergedProperty]:
-        """Load pending initial assessments, including crash recovery and normal deferral.
-
-        Args:
-            exclude_ids: Property IDs to exclude (e.g. current batch just saved).
-
-        Returns:
-            List of MergedProperty objects with notification_status='pending_analysis'.
-        """
+    async def _assessment_batch(
+        self, selection: str, params: list[str], limit: int | None
+    ) -> AssessmentBatch:
+        """Count eligible work, then load only the rows and images this run can use."""
+        if limit is not None and limit < 0:
+            raise ValueError("Assessment limit must be nonnegative")
         async with self._read_connection() as conn:
-            query = """
-                SELECT * FROM properties
-                WHERE notification_status = ?
-                  AND COALESCE(analysis_attempts, 0) < 3
-                  AND analysis_exhausted_reason IS NULL
-                ORDER BY first_seen ASC
-            """
-            params: list[Any] = [NotificationStatus.PENDING_ANALYSIS.value]
+            total = None
+            if limit is not None:
+                async with conn.execute(f"SELECT COUNT(*) {selection}", params) as cursor:
+                    count = await cursor.fetchone()
+                    assert count is not None
+                    total = count[0]
+                if not total or not limit:
+                    return AssessmentBatch([], total)
 
-            if exclude_ids:
-                placeholders = ",".join("?" * len(exclude_ids))
-                query = f"""
-                    SELECT * FROM properties
-                    WHERE notification_status = ?
-                      AND COALESCE(analysis_attempts, 0) < 3
-                      AND analysis_exhausted_reason IS NULL
-                      AND unique_id NOT IN ({placeholders})
-                    ORDER BY first_seen ASC
-                """
-                params.extend(exclude_ids)
-
-            cursor = await conn.execute(query, params)
-            rows = await cursor.fetchall()
-
-            results = [
-                await row_to_merged_property(
-                    row, get_property_images=partial(self._get_property_images, _conn=conn)
-                )
-                for row in rows
+            async with conn.execute(
+                f"SELECT p.* {selection} ORDER BY p.first_seen, p.unique_id LIMIT ?",
+                [*params, limit if limit is not None else -1],
+            ) as cursor:
+                rows = await cursor.fetchall()
+            images = await load_images_by_property(conn, (row["unique_id"] for row in rows))
+            properties = [
+                row_to_merged_property(row, images=images.get(row["unique_id"], ())) for row in rows
             ]
+            return AssessmentBatch(properties, len(properties) if total is None else total)
 
-            if results:
-                logger.info(
-                    "loaded_pending_analysis_retries_from_db",
-                    count=len(results),
-                )
-            return results
+    async def pending_analysis_batch(
+        self, *, limit: int | None = None, exclude_ids: set[str] | None = None
+    ) -> AssessmentBatch:
+        """Recover pending assessments, excluding this run's proposals before counting."""
+        selection = """
+            FROM properties p
+            WHERE p.notification_status = ?
+              AND COALESCE(p.analysis_attempts, 0) < 3
+              AND p.analysis_exhausted_reason IS NULL
+        """
+        params = [NotificationStatus.PENDING_ANALYSIS.value]
+        if exclude_ids:
+            # Bind one JSON array so even a large discovery run uses one SQL parameter.
+            selection += " AND p.unique_id NOT IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(exclude_ids)))
+        return await self._assessment_batch(selection, params, limit)
+
+    async def get_pending_analysis_properties(
+        self, *, exclude_ids: set[str] | None = None
+    ) -> list[MergedProperty]:
+        """Read all pending initial assessments without a run allowance."""
+        return (await self.pending_analysis_batch(exclude_ids=exclude_ids)).properties
 
     async def record_analysis_failure(self, unique_id: str) -> bool:
         """Bound failed initial-analysis retries without making delivery eligible."""
@@ -692,66 +590,55 @@ class ProcessingRepository:
             if not rows:
                 return 0
 
-            retryable = [
-                row["unique_id"]
-                for row in rows
-                if (row["analysis_attempts"] or 0) < max_analysis_attempts
-            ]
-            exhausted = [
-                row["unique_id"]
-                for row in rows
-                if (row["analysis_attempts"] or 0) >= max_analysis_attempts
-            ]
+            pending: list[str] = []
+            sent: list[str] = []
+            exhausted: list[str] = []
+            for row in rows:
+                if (row["analysis_attempts"] or 0) >= max_analysis_attempts:
+                    exhausted.append(row["unique_id"])
+                elif row["notification_status"] == NotificationStatus.SENT.value:
+                    sent.append(row["unique_id"])
+                else:
+                    pending.append(row["unique_id"])
 
-            if exhausted:
-                await conn.executemany(
-                    """UPDATE properties SET analysis_exhausted_reason='initial_failure_limit',
+            now = datetime.now(UTC).isoformat()
+            for placeholders, batch in id_batches(exhausted):
+                await conn.execute(
+                    f"""UPDATE properties SET analysis_exhausted_reason='initial_failure_limit',
                            analysis_exhausted_at=COALESCE(analysis_exhausted_at, ?)
-                       WHERE unique_id=?""",
-                    [(datetime.now(UTC).isoformat(), uid) for uid in exhausted],
-                )
-                logger.warning(
-                    "analysis_retries_exhausted",
-                    count=len(exhausted),
-                    unique_ids=exhausted,
-                    max_attempts=max_analysis_attempts,
+                        WHERE unique_id IN ({placeholders})""",
+                    [now, *batch],
                 )
 
-            if not retryable:
-                return 0
-
-            # Recover already-delivered fallbacks without creating another alert.
-            sent_ids = [
-                row["unique_id"]
-                for row in rows
-                if row["unique_id"] in retryable and row["notification_status"] == "sent"
-            ]
-            if sent_ids:
-                await conn.executemany(
-                    """UPDATE quality_analyses
-                       SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                       WHERE property_unique_id = ?""",
-                    [(datetime.now(UTC).isoformat(), uid) for uid in sent_ids],
+            # Delivered fallbacks retain their alert and the first request time.
+            for placeholders, batch in id_batches(sent):
+                await conn.execute(
+                    f"""UPDATE quality_analyses SET reanalysis_requested_at = ?
+                        WHERE reanalysis_requested_at IS NULL
+                          AND property_unique_id IN ({placeholders})""",
+                    [now, *batch],
                 )
-            ids = [uid for uid in retryable if uid not in sent_ids]
-            if not ids:
-                return len(sent_ids)
-            placeholders = ",".join("?" * len(ids))
 
-            await conn.execute(
-                f"DELETE FROM quality_analyses WHERE property_unique_id IN ({placeholders})",
-                ids,
+            for placeholders, batch in id_batches(pending):
+                await conn.execute(
+                    f"DELETE FROM quality_analyses WHERE property_unique_id IN ({placeholders})",
+                    batch,
+                )
+                await conn.execute(
+                    f"""UPDATE properties SET notification_status = ?
+                        WHERE unique_id IN ({placeholders})""",
+                    [NotificationStatus.PENDING_ANALYSIS.value, *batch],
+                )
+
+        if exhausted:
+            logger.warning(
+                "analysis_retries_exhausted",
+                count=len(exhausted),
+                max_attempts=max_analysis_attempts,
             )
-            await conn.execute(
-                f"""
-                UPDATE properties SET notification_status = ?
-                WHERE unique_id IN ({placeholders})
-                """,
-                [NotificationStatus.PENDING_ANALYSIS.value, *ids],
-            )
-
-        logger.info("reset_failed_analyses", count=len(ids), unique_ids=ids)
-        return len(retryable)
+        if pending:
+            logger.info("reset_failed_analyses", count=len(pending))
+        return len(pending) + len(sent)
 
     # ------------------------------------------------------------------
     # Re-analysis support
@@ -774,10 +661,7 @@ class ProcessingRepository:
         async with self._transaction() as conn:
             now = datetime.now(UTC).isoformat()
             total = 0
-            chunk_size = 500
-            for i in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[i : i + chunk_size]
-                placeholders = ",".join("?" * len(chunk))
+            for placeholders, chunk in id_batches(dict.fromkeys(unique_ids)):
                 cursor = await conn.execute(
                     f"""
                     UPDATE quality_analyses
@@ -801,47 +685,27 @@ class ProcessingRepository:
         Only targets properties that already have a quality analysis.
 
         Args:
-            outcodes: Outcode prefixes to match (e.g. ["E2", "E8"]).
+            outcodes: Exact outcodes to match (e.g. ["E2", "E8"]).
             all_properties: If True, mark all analyzed properties.
 
         Returns:
             Number of rows updated.
         """
-        if not outcodes and not all_properties:
-            return 0
+        scope = ""
+        params = [datetime.now(UTC).isoformat()]
+        if not all_properties:
+            codes = {code.strip().upper() for code in outcodes or () if code.strip()}
+            if not codes:
+                return 0
+            scope = f"WHERE {PROPERTY_OUTCODE_SQL} IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(codes)))
         async with self._transaction() as conn:
-            now = datetime.now(UTC).isoformat()
-
-            if all_properties:
-                cursor = await conn.execute(
-                    """
-                    UPDATE quality_analyses
+            cursor = await conn.execute(
+                f"""UPDATE quality_analyses
                     SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                    WHERE property_unique_id IN (
-                        SELECT unique_id FROM properties
-                    )
-                    """,
-                    (now,),
-                )
-            else:
-                # Build OR conditions for outcode prefix matching
-                conditions = []
-                params: list[str] = [now]
-                for outcode in outcodes or []:
-                    conditions.append("UPPER(p.postcode) LIKE ?")
-                    params.append(f"{outcode.upper()} %")
-                or_clause = " OR ".join(conditions)
-                cursor = await conn.execute(
-                    f"""
-                    UPDATE quality_analyses
-                    SET reanalysis_requested_at = COALESCE(reanalysis_requested_at, ?)
-                    WHERE property_unique_id IN (
-                        SELECT p.unique_id FROM properties p
-                        WHERE {or_clause}
-                    )
-                    """,
-                    params,
-                )
+                    WHERE property_unique_id IN (SELECT p.unique_id FROM properties p {scope})""",
+                params,
+            )
 
         count = cursor.rowcount
         logger.info(
@@ -852,54 +716,25 @@ class ProcessingRepository:
         )
         return count
 
-    async def get_reanalysis_queue(self, *, outcode: str | None = None) -> list[MergedProperty]:
-        """Load properties flagged for re-analysis.
-
-        Reconstructs MergedProperty objects from DB rows, same pattern
-        as get_pending_analysis_properties().
-
-        Args:
-            outcode: Optional outcode filter (prefix match).
-
-        Returns:
-            List of MergedProperty objects needing re-analysis.
+    async def reanalysis_batch(
+        self, *, limit: int | None = None, outcode: str | None = None
+    ) -> AssessmentBatch:
+        """Load requested reassessments in original discovery order."""
+        selection = """
+            FROM properties p
+            JOIN quality_analyses q ON p.unique_id = q.property_unique_id
+            WHERE q.reanalysis_requested_at IS NOT NULL
+              AND p.analysis_exhausted_reason IS NULL
         """
-        async with self._read_connection() as conn:
-            if outcode:
-                query = """
-                    SELECT p.* FROM properties p
-                    JOIN quality_analyses q ON p.unique_id = q.property_unique_id
-                    WHERE q.reanalysis_requested_at IS NOT NULL
-                      AND p.analysis_exhausted_reason IS NULL
-                      AND UPPER(p.postcode) LIKE ?
-                    ORDER BY p.first_seen ASC
-                """
-                params: list[str] = [f"{outcode.upper()} %"]
-                cursor = await conn.execute(query, params)
-            else:
-                cursor = await conn.execute("""
-                    SELECT p.* FROM properties p
-                    JOIN quality_analyses q ON p.unique_id = q.property_unique_id
-                    WHERE q.reanalysis_requested_at IS NOT NULL
-                      AND p.analysis_exhausted_reason IS NULL
-                    ORDER BY p.first_seen ASC
-                """)
+        params = []
+        if outcode is not None:
+            selection += f" AND {PROPERTY_OUTCODE_SQL} = ?"
+            params.append(outcode.strip().upper())
+        return await self._assessment_batch(selection, params, limit)
 
-            rows = await cursor.fetchall()
-
-            results = [
-                await row_to_merged_property(
-                    row, get_property_images=partial(self._get_property_images, _conn=conn)
-                )
-                for row in rows
-            ]
-
-            logger.info("loaded_reanalysis_queue", count=len(results))
-            return results
-
-    # ------------------------------------------------------------------
-    # Re-analysis support
-    # ------------------------------------------------------------------
+    async def get_reanalysis_queue(self, *, outcode: str | None = None) -> list[MergedProperty]:
+        """Read all requested reassessments without a run allowance."""
+        return (await self.reanalysis_batch(outcode=outcode)).properties
 
     async def complete_reanalysis(
         self,
