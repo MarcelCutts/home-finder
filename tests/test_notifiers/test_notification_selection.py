@@ -360,7 +360,9 @@ async def test_archiving_stops_only_known_unsent_parts_preserving_plan_and_recei
     assert await storage.deliveries.get(key) == after
     for field in ("plan_json", "plan_sha256", "receipts_json", "next_part", "selection_json"):
         assert after[field] == before[field]
-    if state in {"sending", "uncertain", "review"}:
+    if state in {"sending", "uncertain"}:
+        assert after == {**before, "stop_reason": "user_archived"}
+    elif state == "review":
         assert after == before
     else:
         assert after["state"] == "suppressed" and after["reason"] == "user_archived"
@@ -384,9 +386,10 @@ async def test_claim_rechecks_archive_after_planning(
     assert (await storage.deliveries.get(row["event_key"]))["reason"] == "user_archived"
 
 
+@pytest.mark.parametrize("reopen_before_settlement", [False, True])
 @pytest.mark.parametrize("outcome", ["acknowledged", "waiting", "blocked"])
 async def test_stopped_in_flight_part_settles_before_the_next_alert_can_start(
-    storage, make_merged_property, make_quality_analysis, outcome
+    storage, make_merged_property, make_quality_analysis, outcome, reopen_before_settlement
 ):
     merged = make_merged_property()
     row = await select(
@@ -398,11 +401,14 @@ async def test_stopped_in_flight_part_settles_before_the_next_alert_can_start(
     assert await storage.deliveries.claim(key, "123456:123", 0)
     await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
     assert (await storage.deliveries.get(key))["state"] == "sending"
+    if reopen_before_settlement:
+        await storage.update_user_status(merged.unique_id, UserStatus.NEW)
     if outcome == "acknowledged":
         await storage.deliveries.acknowledge(key, 0, [11])
     else:
         await storage.deliveries.fail(key, 0, outcome, "fixture", retry_after=60)
-    await storage.update_user_status(merged.unique_id, UserStatus.NEW)
+    if not reopen_before_settlement:
+        await storage.update_user_status(merged.unique_id, UserStatus.NEW)
     saved = await storage.deliveries.get(key)
     assert (saved["state"], saved["reason"]) == ("suppressed", "user_archived")
     assert json.loads(saved["receipts_json"]) == ([[11]] if outcome == "acknowledged" else [])

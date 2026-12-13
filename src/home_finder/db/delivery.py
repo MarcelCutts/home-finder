@@ -53,6 +53,13 @@ async def suppress_stopped_deliveries(conn: aiosqlite.Connection, uid: str) -> N
     reason = stopped_reason(row["user_status"], bool(row["is_off_market"]))
     if reason is None:
         return
+    # A later reopen cannot undo the stop. Keep the dispatch state and any
+    # uncertainty intact until a receipt, refusal or reconciliation arrives.
+    await conn.execute(
+        """UPDATE notification_deliveries SET stop_reason=?
+           WHERE property_id=? AND state IN ('sending','uncertain') AND stop_reason IS NULL""",
+        (reason, uid),
+    )
     stopped = await conn.execute(
         """UPDATE notification_deliveries SET state='suppressed',reason=?,
                updated_at=CURRENT_TIMESTAMP
@@ -347,7 +354,8 @@ class DeliveryRepository:
 
     async def _suppress_if_stopped(self, conn: aiosqlite.Connection, key: str) -> bool:
         async with conn.execute(
-            """SELECT d.property_id,d.kind,d.price_history_id,p.user_status,p.is_off_market
+            """SELECT d.property_id,d.kind,d.price_history_id,d.stop_reason,
+                      p.user_status,p.is_off_market
                FROM notification_deliveries d JOIN properties p ON p.unique_id=d.property_id
                WHERE d.event_key=? AND d.state IN ('queued','ready','waiting','blocked')""",
             (key,),
@@ -355,10 +363,10 @@ class DeliveryRepository:
             delivery = await cur.fetchone()
         if delivery is None:
             return False
-        reason: str | None
-        if delivery["kind"] == "discovery":
+        reason: str | None = delivery["stop_reason"]
+        if reason is None and delivery["kind"] == "discovery":
             reason = stopped_reason(delivery["user_status"], bool(delivery["is_off_market"]))
-        else:
+        elif reason is None:
             row = await _price_context(conn, delivery["property_id"])
             if row is None:
                 return False

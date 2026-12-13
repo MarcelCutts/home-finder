@@ -905,6 +905,14 @@ async def migrate_015_notification_selection(conn: aiosqlite.Connection) -> None
                 (json_valid(selection_json) AND length(selection_json)<=2000))""")
 
 
+async def migrate_016_delivery_stops(conn: aiosqlite.Connection) -> None:
+    """Keep a stop independent of the outcome of an outstanding request."""
+    async with conn.execute("PRAGMA table_info(notification_deliveries)") as cursor:
+        columns = {row[1] for row in await cursor.fetchall()}
+    if "stop_reason" not in columns:
+        await conn.execute("ALTER TABLE notification_deliveries ADD COLUMN stop_reason TEXT")
+
+
 _MigrationFn = Callable[[aiosqlite.Connection], Coroutine[Any, Any, None]]
 
 MIGRATIONS: list[_MigrationFn] = [
@@ -923,6 +931,7 @@ MIGRATIONS: list[_MigrationFn] = [
     migrate_013_analysis_exhaustion,
     migrate_014_enrichment_recovery,
     migrate_015_notification_selection,
+    migrate_016_delivery_stops,
 ]
 
 

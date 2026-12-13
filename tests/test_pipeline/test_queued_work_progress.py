@@ -215,6 +215,30 @@ async def test_missing_cache_defers_without_attempt_or_delivery_then_recovers(
     assert cache.await_count == 2
 
 
+async def test_provider_deadline_does_not_cover_failure_persistence(
+    storage, settings, boundaries, make_merged_property
+):
+    _, quality, _ = boundaries
+    quality.analyze_single_merged.side_effect = TimeoutError("provider")
+    settings = settings.model_copy(update={"property_analysis_timeout": 0.02})
+    pending = make_merged_property(images=gallery())
+    await storage.processing.save_pre_analysis_properties([pending], {})
+    record = storage.processing.record_analysis_failure
+
+    async def slow_return(uid):
+        result = await record(uid)
+        # A committed failure may still be awaiting acknowledgement from SQLite.
+        await asyncio.sleep(0.05)
+        return result
+
+    with patch.object(storage.processing, "record_analysis_failure", side_effect=slow_return):
+        summary = await process_initial_assessments(
+            CandidateBatch(), settings, storage, AsyncMock()
+        )
+    assert summary.failed == quality.analyze_single_merged.await_count == 1
+    assert (await storage.web.get_property_detail(pending.unique_id))["analysis_attempts"] == 1
+
+
 @pytest.mark.parametrize("failure", ["exception", "incomplete", "timeout", "provider_timeout"])
 async def test_failed_initial_analysis_has_bounded_attempts_and_no_delivery(
     storage, settings, boundaries, make_merged_property, make_quality_analysis, failure
