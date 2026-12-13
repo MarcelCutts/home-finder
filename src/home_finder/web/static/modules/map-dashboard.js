@@ -179,6 +179,7 @@ if (mapEl && resultsEl) {
   }
 
   function attachMarkerEvents(marker, p) {
+    let pendingPin = null;
     marker.on("mouseover", function () {
       const card = findCard(p.id);
       if (card) {
@@ -208,6 +209,7 @@ if (mapEl && resultsEl) {
 
       // Build stable wrapper with skeleton inside
       const wrapper = document.createElement("div");
+      pendingPin = wrapper;
       wrapper.className = "pinned-card";
       const dismiss = document.createElement("button");
       dismiss.className = "pinned-card-dismiss";
@@ -243,6 +245,8 @@ if (mapEl && resultsEl) {
             inner.appendChild(doc.body.firstChild);
           }
           inner.classList.remove("fade-out");
+          pendingPin = null;
+          htmx.process(inner);
           const pinned = wrapper.querySelector(".property-card");
           if (pinned) {
             if (marker.isPopupOpen()) marker.getPopup().update();
@@ -253,11 +257,16 @@ if (mapEl && resultsEl) {
         }, fadeMs);
       } catch {
         if (!wrapper.isConnected) return;
+        pendingPin = null;
         wrapper.remove();
         window.location.href = "/property/" + encodeURIComponent(p.id);
       }
     });
     marker.on("popupclose", function () {
+      // In map view the separate dismiss button is hidden. Retire the pending
+      // wrapper so neither a late response nor a late error can act on it.
+      if (pendingPin) pendingPin.remove();
+      pendingPin = null;
       const pill = findPill(p.id);
       if (pill) pill.classList.remove("active");
     });

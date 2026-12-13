@@ -92,8 +92,28 @@ class TestIsPropertyCached:
         (cache_dir / "gallery_000_abc12345.jpg").write_bytes(b"fake image")
         assert is_property_cached(str(tmp_path), "openrent:999")
 
+    def test_partial_and_thumbnail_files_cannot_skip_enrichment(self, tmp_path: Path) -> None:
+        cache = get_cache_dir(str(tmp_path), "openrent:999")
+        cache.mkdir(parents=True)
+        (cache / "gallery_000_12345678.jpg.part").write_bytes(b"partial")
+        (cache / "thumb_gallery_000_12345678.jpg").write_bytes(b"thumbnail")
+        assert not is_property_cached(str(tmp_path), "openrent:999")
+        assert copy_cached_images(str(tmp_path), "openrent:999", "zoopla:1") == 1
+        assert not is_property_cached(str(tmp_path), "zoopla:1")
+
 
 class TestSaveAndReadImageBytes:
+    def test_interruption_preserves_previous_bytes(self, tmp_path: Path) -> None:
+        path = tmp_path / "gallery_000_12345678.jpg"
+        path.write_bytes(b"original")
+        with (
+            patch.object(Path, "replace", side_effect=OSError("interrupted")),
+            pytest.raises(OSError, match="interrupted"),
+        ):
+            save_image_bytes(path, b"new")
+        assert list(tmp_path.iterdir()) == [path]
+        assert path.read_bytes() == b"original"
+
     def test_round_trip(self, tmp_path: Path) -> None:
         path = tmp_path / "sub" / "image.jpg"
         data = b"fake image data"

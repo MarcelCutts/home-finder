@@ -57,6 +57,7 @@ from home_finder.utils.image_cache import (
     find_cached_file,
     find_thumbnail,
     get_cache_dir,
+    is_cached_asset,
     safe_dir_name,
 )
 from home_finder.utils.image_hash import hash_from_disk, hashes_match
@@ -392,7 +393,7 @@ def _resolve_cached_thumbnail(unique_id: str, image_url: str | None, data_dir: s
     cache_dir = get_cache_dir(data_dir, unique_id)
     if cache_dir.is_dir():
         for f in sorted(cache_dir.iterdir()):
-            if f.name.startswith("gallery_") and f.is_file():
+            if f.name.startswith("gallery_") and is_cached_asset(f):
                 thumb = find_thumbnail(f)
                 serve = thumb or f
                 return f"/images/{safe_id}/{serve.name}"
@@ -534,7 +535,7 @@ async def serve_cached_image(unique_id: str, filename: str, data_dir: DataDirDep
 
     image_path = get_cache_dir(data_dir, unique_id) / filename
 
-    if not image_path.is_file():
+    if not is_cached_asset(image_path):
         return JSONResponse({"error": "not found"}, status_code=404)
 
     # Determine media type from extension

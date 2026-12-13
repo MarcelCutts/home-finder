@@ -237,7 +237,7 @@ async def hash_cached_gallery(
     Returns:
         Dict mapping unique_id to list of hash hex strings.
     """
-    from home_finder.utils.image_cache import get_cache_dir
+    from home_finder.utils.image_cache import get_cache_dir, is_cached_asset
 
     def _hash_all() -> dict[str, list[str]]:
         purge_corrupt_cached_images(data_dir, unique_ids)
@@ -248,6 +248,8 @@ async def hash_cached_gallery(
                 continue
             hashes: list[str] = []
             for img_path in sorted(cache_dir.glob("gallery_*")):
+                if not is_cached_asset(img_path):
+                    continue
                 h = hash_from_disk(img_path)
                 if h is not None:
                     hashes.append(h)

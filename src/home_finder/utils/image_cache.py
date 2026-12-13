@@ -1,6 +1,7 @@
 """Disk-based image cache for property images."""
 
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -93,6 +94,16 @@ def url_to_filename(url: str, image_type: str, index: int) -> str:
     return f"{image_type}_{index:03d}_{url_hash}.{ext}"
 
 
+def is_cached_asset(entry: Path | os.DirEntry[str]) -> bool:
+    """Only published files may be served, copied or used as image evidence."""
+    if entry.name.startswith(".") or entry.name.lower().endswith(_TEMP_SUFFIXES):
+        return False
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
+
+
 def _find_cached_files(cache_dir: Path, image_type: str, hashes: set[str]) -> dict[str, Path]:
     """Scan once for the requested hashes. A cache can change between calls.
 
@@ -106,12 +117,7 @@ def _find_cached_files(cache_dir: Path, image_type: str, hashes: set[str]) -> di
     with suppress(OSError), os.scandir(cache_dir) as entries:
         for entry in entries:
             name = entry.name
-            if not name.startswith(prefix) or name.lower().endswith(_TEMP_SUFFIXES):
-                continue
-            try:
-                if not entry.is_file():
-                    continue
-            except OSError:
+            if not name.startswith(prefix) or not is_cached_asset(entry):
                 continue
             for key in _CACHE_HASH.findall(name, len(prefix)):
                 if key in hashes:
@@ -149,7 +155,7 @@ def copy_cached_images(data_dir: str, from_id: str, to_id: str) -> int:
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
     for src_file in src_dir.iterdir():
-        if not src_file.is_file() or src_file.name.startswith("."):
+        if not is_cached_asset(src_file):
             continue
         dst_file = dst_dir / src_file.name
         if dst_file.exists():
@@ -182,7 +188,10 @@ def is_property_cached(data_dir: str, unique_id: str) -> bool:
     cache_dir = get_cache_dir(data_dir, unique_id)
     if not cache_dir.is_dir():
         return False
-    return any(path.is_file() and not path.name.startswith(".") for path in cache_dir.iterdir())
+    return any(
+        path.name.startswith(("gallery_", "floorplan_")) and is_cached_asset(path)
+        for path in cache_dir.iterdir()
+    )
 
 
 def get_cached_image_path(
@@ -193,9 +202,19 @@ def get_cached_image_path(
 
 
 def save_image_bytes(path: Path, data: bytes) -> None:
-    """Write image bytes to disk, creating parent dirs as needed."""
+    """Publish the file only after writing and closing it on the same filesystem."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".download-", delete=False
+        ) as temp:
+            staged = Path(temp.name)
+            temp.write(data)
+        staged.replace(path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def clear_image_cache(data_dir: str, unique_id: str) -> None:
@@ -270,7 +289,9 @@ def generate_thumbnail(original_path: Path, max_dim: int = THUMBNAIL_MAX_DIM) ->
             rgb = img.convert("RGB") if img.mode in ("RGBA", "P", "CMYK") else img
 
             rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-            rgb.save(thumb_path, "JPEG", quality=80)
+            buffer = io.BytesIO()
+            rgb.save(buffer, "JPEG", quality=80)
+            save_image_bytes(thumb_path, buffer.getvalue())
             return thumb_path
     except Exception:
         logger.warning(
@@ -307,7 +328,7 @@ def backfill_thumbnails(data_dir: str) -> tuple[int, int, int]:
         if not prop_dir.is_dir():
             continue
         for img_file in sorted(prop_dir.iterdir()):
-            if not img_file.name.startswith("gallery_") or not img_file.is_file():
+            if not img_file.name.startswith("gallery_") or not is_cached_asset(img_file):
                 continue
             if find_thumbnail(img_file) is not None:
                 skipped += 1
