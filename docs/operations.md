@@ -36,13 +36,15 @@ activating collection or moving the authority is a separate operational decision
 
 ## Back up and migrate
 
-The core repairs added retained listing text and paid-attempt accounting in
-schemas 8–9. The focused repair stack adds image provenance (10), visual
-checkpoints (11) and bounded delivery records (12). Earlier schemas migrate
-sequentially. Existing property IDs, owner status, notes,
-Telegram update IDs, images and history stay in place. Older binaries refuse a
-newer schema, so rollback requires a verified backup, not an older binary pointed
-at the upgraded file.
+Schemas 8–12 added retained listing text, paid-attempt accounting, image
+provenance, visual checkpoints and delivery records. Schemas 13–15 record
+exhausted assessments, enrichment recovery requests and alert selection.
+Schema 16 adds a nullable `notification_deliveries.stop_reason` for requests
+that are in flight or awaiting reconciliation. Historical rows start with
+no recorded stop. Earlier schemas migrate sequentially. Existing property
+IDs, owner status, notes, Telegram update IDs, images and history stay in place.
+Older binaries refuse a newer schema. To roll back, restore a verified backup
+from before the upgrade.
 
 Before activation, use the new version's backup command against the old database.
 It opens the source read-only and uses SQLite's backup API, including live WAL
@@ -308,8 +310,11 @@ announced or tracked gets a recorded `no_prior_interest` suppression for that re
 Archived, rejected and recorded off-market homes cannot start alerts. Current state
 is checked again before planning and atomically before each dispatch. Archiving
 between parts stops known unsent work while preserving acknowledgements and the
-frozen plan. An in-flight or uncertain request still needs reconciliation; an archive
-action does not prove it was undelivered. Unarchiving does not replay old events.
+frozen plan. If a request is already in flight, the stop survives reopening
+and a runner restart. A receipt still counts for the part that was sent.
+An uncertain outcome still needs reconciliation. Confirming non-delivery
+or acknowledging a part leaves any remaining parts of that alert suppressed.
+New price revisions receive their own selection decisions.
 
 Review alternative cutoffs without credentials, migration, intent creation or sends:
 

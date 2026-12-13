@@ -56,10 +56,12 @@ when another portal lists the same home for less.
   receipts, retained text, price revisions, value updates and alert decisions
   share the transaction. An exception leaves earlier batches available. A
   repeated ID in the same batch is processed in receipt order.
-- `db/listing_projection.py` rebuilds text and price bounds from all linked
-  listings. A change on a secondary listing updates the range without replacing
-  the selected rent. Missing memberships keep earlier bounds until the source
-  of each quote is known.
+- `db/listing_projection.py` rebuilds text and price bounds from linked
+  listings. A portal added from historical membership starts without an
+  observed quote. A new receipt on a secondary listing updates the range
+  without replacing the selected rent. Replaying an unchanged primary quote
+  preserves a lower rent selected from another portal. Missing memberships
+  keep earlier bounds until the source of each quote is known.
 - When live matching links a new platform, a lower price can become the
   selected rent. The merge, revision, alert decision and retirement of pending
   rows commit together. Maintenance merges preserve the selected rent.
@@ -190,8 +192,9 @@ The environment prefix is `HOME_FINDER_`. Existing `ENABLE_QUALITY_FILTER`,
 `QUALITY_FILTER_MAX_IMAGES`, and `REQUIRE_FLOORPLAN` keys remain compatible even
 though analysis is not a filter and floorplan admission has documented exceptions.
 Existing database status values are also preserved. `NotificationStatus` is a
-legacy combined processing/notification projection; consult delivery intent and
-receipt state for transport outcomes. No schema migration is part of this change.
+legacy combined processing/notification projection. Consult delivery intent and
+receipt state for transport outcomes. [Schema 16](operations.md#back-up-and-migrate)
+records a stop independently of a pending Telegram response.
 
 ## Run metrics and diagnostics
 

@@ -4,7 +4,13 @@ The main risk was a home changing in several steps. An interruption between a
 portal quote, a price revision and its alert could leave a combination that a
 retry would never repair. Each observation batch now commits those decisions
 together. A live merge also commits the change of ownership and any newly
-selected rent together. No schema migration or historical backfill is needed.
+selected rent together.
+
+The 13 December follow-up also covers a stop that arrives while a Telegram
+request is outstanding. [Schema 16](../operations.md#back-up-and-migrate)
+records that stop on the event. Reopening a home cannot clear the stop, even
+if the runner restarts before it knows whether the request succeeded.
+Reconciliation can still record a real receipt. Back up before upgrading.
 
 ## Local measurements
 
@@ -14,15 +20,15 @@ Each row reports the median of five untraced runs. The read counts come from
 one separate traced warmup. They count SELECT statements, including image
 queries, and exclude statements such as transaction controls.
 
-| Workload | Original `51dd9c6` | Updated `d3ed551` | Reads before → after |
+| Workload | Main `e3352f3` | After review fixes | Reads before → after |
 | --- | ---: | ---: | ---: |
-| Collect 200 known listings | 247.81 ms | 8.47 ms | 2,402 → 6 |
-| Load 500 homes for duplicate matching | 48.21 ms | 21.00 ms | 502 → 3 |
-| Load 500 pending assessments | 42.35 ms | 16.77 ms | 501 → 2 |
-| Select 75 of 500 pending assessments | 41.74 ms | 2.87 ms | 501 → 3 |
-| Compare 100 unrelated gallery pairs | 469.86 ms | 3.64 ms | — |
-| Compare 100 half-matching gallery pairs | 297.85 ms | 2.88 ms | — |
-| Compare 100 identical gallery pairs | 24.16 ms | 1.49 ms | — |
+| Collect 200 known listings | 276.48 ms | 10.65 ms | 2,402 → 6 |
+| Load 500 homes for duplicate matching | 52.16 ms | 26.84 ms | 502 → 3 |
+| Load 500 pending assessments | 47.21 ms | 23.60 ms | 501 → 2 |
+| Select 75 of 500 pending assessments | 46.53 ms | 4.86 ms | 501 → 3 |
+| Compare 100 unrelated gallery pairs | 475.60 ms | 4.43 ms | — |
+| Compare 100 half-matching gallery pairs | 306.71 ms | 3.80 ms | — |
+| Compare 100 identical gallery pairs | 24.09 ms | 1.97 ms | — |
 
 The 200 receipts arrived in one callback. Commits fell from 603 to one. Real
 runs can have many callbacks. Homes each had five gallery images in the storage
@@ -42,40 +48,40 @@ with the old source tree.
 ```sh
 uv sync --locked --all-extras --python 3.14.7
 base=$(mktemp -d)
-git archive 51dd9c6 src | tar -xf - -C "$base"
+git archive e3352f3 src | tar -xf - -C "$base"
 PYTHONPATH="$base/src" .venv/bin/python scripts/benchmark_pipeline.py
 .venv/bin/python scripts/benchmark_pipeline.py
 ```
 
-Two additional local experiments isolated the web and filesystem work.
+### Dashboard trade-off
 
-- A FastAPI test client requested a page with 24 cards, 1,000 map markers
-  and ten cached images plus thumbnails per home. Median response time across
-  ten alternating requests after warmup fell from 102.92 ms to 8.94 ms.
-  Only the route module varied. Both routes used the updated storage layer.
-  Chromium separately checked lazy popups, missing thumbnails and late responses.
-- Restoring 75 fully cached homes with 20 gallery URLs each took 83.71 ms
-  before the single-scan change and 3.61 ms after it, across seven runs.
-  With thumbnails present, the medians were 96.08 ms and 4.29 ms.
-  Cache entries are checked again on the next call.
+A separate in-process HTTP check loaded 24 cards and 1,000 assessed markers.
+These medians cover ten requests after warmup on each revision. Validating
+historical assessments increased the combined page and marker query time
+from 6.15 ms to 8.62 ms. The full request took 23.77 ms on main and 14.85 ms
+after the changes with an empty image cache. With ten gallery files and ten
+thumbnails per home, it took 155.20 ms and 15.41 ms respectively. Only
+visible cards need thumbnail lookups. The timings exclude browser rendering
+and network latency.
 
 ## Verification on the updated branch
 
 | Check | Result |
 | --- | --- |
-| Python 3.14.7 with four pytest workers | 4,332 passed in 32.84 s |
-| Python 3.14.7 with one process, inline snapshots and branch coverage | 4,332 passed in 110.65 s with 91.32% coverage |
-| Python 3.11.14 with four pytest workers | 4,332 passed in 34.77 s |
-| Chromium and the local test dashboard | 81 passed with two upstream WebSocket deprecation warnings |
+| Python 3.14.7 with four pytest workers | 4,349 passed in 16.60 s |
+| Python 3.14.7 with one process, inline snapshots and branch coverage | 4,349 passed in 52.83 s with 92.98% coverage |
+| Python 3.11.14 with four pytest workers | 4,349 passed in 26.20 s |
+| Chromium and the local test dashboard | 83 passed with two upstream WebSocket deprecation warnings |
+| Separate review cases | 17 offline and 3 Chromium checks passed |
+| Gallery matching | All 2,000 generated gallery comparisons agreed with ImageHash 4.3.2 |
 | Ruff, formatting and strict mypy | Passed for application code and the benchmark. Ruff and formatting also passed for the tests |
 | Source archive and wheel | Built with a clean build cache. The installed wheel reopened a synthetic database and passed SQLite integrity and foreign-key checks |
 
-The original four-worker run took 247.39 s for 4,251 tests on Python 3.14.7.
-The tests now track the SQLite connections they open instead of walking the
-entire Python heap after each case. Source-delay tests verify the requested
-intervals with a mock sleep function. Production pacing stays in place. The test timings
-are single runs with the CI Hypothesis profile. They include local scheduling
-and filesystem effects.
+The offline timings are single runs with the CI Hypothesis profile. They
+include local scheduling and filesystem effects. The suite uses the
+[SQLite worker check](../../tests/plugins/aiosqlite_leaks.py) from main.
+Delivery tests restore the one-second pause where they verify pacing and
+record the requested delay with a mock sleep function.
 
 The local suites use synthetic homes and mock provider boundaries. No portal
 qualification, paid analysis, owner-data migration, live Telegram send or
@@ -87,10 +93,13 @@ deployment was part of this review.
 | --- | --- | --- |
 | Abort the alert insert during collection or consolidation | Retry preserves the original ownership and records one revision when it succeeds | [Receipts](../../tests/test_pipeline/test_observation_accounting.py), [merges](../../tests/test_pipeline/test_cross_run_consolidation.py) |
 | Attach a portal that is already declared in older JSON | Keep the portal, its URL and any unexplained price bounds. Avoid a false new-platform alert | [Price history](../../tests/test_db/test_price_history.py), [merge safety](../../tests/test_db/test_merge_safety.py) |
-| Archive and reopen a home while an alert is outstanding | Retain acknowledged parts and uncertain sends. A stopped event stays stopped | [Delivery recovery](../../tests/test_notifiers/test_delivery_recovery.py) |
-| Mix new and interrupted assessments under a cap | Oldest pending home first, alternating while both queues have work. Count every deferral | [Queue reads](../../tests/test_db/test_assessment_batches.py), [recovery](../../tests/test_pipeline/test_recovery.py) |
+| Replay a primary quote or receive a new portal URL | Preserve the selected rent on replay and count real quotes only | [Portal observations](../../tests/test_db/test_portal_observations.py) |
+| Archive and reopen a home while an alert is outstanding | Retain acknowledged parts and uncertain sends. A stopped event stays stopped through restart and reconciliation | [Selection](../../tests/test_notifiers/test_notification_selection.py), [recovery](../../tests/test_notifiers/test_delivery_recovery.py) |
+| Mix new and interrupted assessments under a cap | Oldest pending home first, alternating while both queues have work. Count every deferral | [Queue reads](../../tests/test_db/test_assessment_batches.py), [recovery](../../tests/test_pipeline/test_queued_work_progress.py) |
 | Damage a stored image or return invalid media alongside accepted details | Keep usable evidence and other homes. Leave original rows available for inspection | [Stored media](../../tests/test_db/test_assessment_batches.py), [cache](../../tests/test_utils/test_image_cache.py) |
 | Load an older stringified assessment, a truncated assessment or an oversized page number | Display valid evidence consistently, hide unsupported scores and return a valid page | [Filters and navigation](../../tests/test_web/test_filter_navigation.py) |
+| Close a map popup during a pending request or change interest on a pinned card | Ignore a late response after dismissal and apply each visible action once | [Chromium](../../tests/test_web/browser/test_browser_e2e.py) |
+| Interrupt an image download | Ignore the unfinished file in thumbnail selection and return HTTP 404 for a direct request | [Cached images](../../tests/test_web/test_cached_images.py) |
 
 ## Implementation references
 
