@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import imagehash
+import pytest
 from PIL import Image
 from pydantic import HttpUrl
 

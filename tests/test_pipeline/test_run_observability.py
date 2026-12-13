@@ -212,6 +212,7 @@ async def test_assessment_event_precedes_confirmed_delivery(
 
     with (
         patch("home_finder.pipeline.assessment.PropertyQualityAnalyzer", return_value=analyzer),
+        patch("home_finder.pipeline.flow.telegram.DELIVERY_PAUSE_SECONDS", 1.0),
         patch("home_finder.pipeline.flow.asyncio.sleep", new_callable=AsyncMock) as delay,
     ):
         await _run_pipeline_with_storage(settings, storage)

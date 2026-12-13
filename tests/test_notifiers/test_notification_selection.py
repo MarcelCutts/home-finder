@@ -416,6 +416,38 @@ async def test_stopped_in_flight_part_settles_before_the_next_alert_can_start(
     assert await status(storage, merged.unique_id) == "dashboard_only"
 
 
+@pytest.mark.parametrize("action", ["retry", "acknowledge"])
+async def test_stop_survives_interrupted_dispatch_and_operator_reconciliation(
+    tmp_path, make_merged_property, make_quality_analysis, action
+):
+    path = str(tmp_path / "interrupted.db")
+    merged = make_merged_property()
+    async with PropertyStorage(path) as storage:
+        row = await select(
+            storage, merged, make_quality_analysis(), NotificationPolicy(min_fit_score=0)
+        )
+        key = row["event_key"]
+        part = DeliveryPart(method="message", payload={"text": "fixture"})
+        await storage.deliveries.prepare(key, "123456:123", DeliveryPlan(parts=(part, part)))
+        assert await storage.deliveries.claim(key, "123456:123", 0)
+        await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
+        await storage.update_user_status(merged.unique_id, UserStatus.INTERESTED)
+
+    async with PropertyStorage(path) as storage:
+        await storage.deliveries.recover()
+        interrupted = await storage.deliveries.get(key)
+        assert interrupted["state"] == "uncertain"
+        assert interrupted["stop_reason"] == "user_archived"
+        assert await storage.deliveries.pending() == []
+        ids = [11] if action == "acknowledge" else None
+        await storage.deliveries.resolve(key, action, "test-receipt-log", message_ids=ids)
+        saved = await storage.deliveries.get(key)
+        assert (saved["state"], saved["reason"]) == ("suppressed", "user_archived")
+        assert json.loads(saved["receipts_json"]) == ([ids] if ids else [])
+        assert await storage.deliveries.pending() == []
+        assert await status(storage, merged.unique_id) == "dashboard_only"
+
+
 @pytest.mark.parametrize("stopped", ["archived", "rejected", "off_market"])
 async def test_stopping_rate_limited_alert_preserves_recipient_delay_through_restart(
     tmp_path, make_merged_property, make_quality_analysis, stopped
