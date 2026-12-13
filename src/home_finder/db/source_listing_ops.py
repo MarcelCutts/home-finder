@@ -56,12 +56,22 @@ def _source_values(
 
 
 async def retain_source_listings(
-    conn: aiosqlite.Connection, properties: Sequence[Property], *, canonical: bool = False
+    conn: aiosqlite.Connection,
+    properties: Sequence[Property],
+    *,
+    canonical: bool = False,
+    search_receipt: bool = False,
 ) -> None:
     """Retain portal fields and source text. Only explicit saves establish ownership."""
     now = datetime.now(UTC).isoformat()
+    statement = _INSERT + _REFRESH_DETAILS + ", image_url = excluded.image_url"
+    if search_receipt:
+        # Unowned search rows can acquire a new slug before their first
+        # promotion. Processing checkpoints must not attest to a real quote.
+        statement += """, is_backfilled = 0,
+            url = CASE WHEN merged_id IS NULL OR is_backfilled THEN excluded.url ELSE url END"""
     await conn.executemany(
-        _INSERT + _REFRESH_DETAILS + ", image_url = excluded.image_url",
+        statement,
         [_source_values(prop, now, canonical=canonical) for prop in properties],
     )
     linked = await apply_source_texts(

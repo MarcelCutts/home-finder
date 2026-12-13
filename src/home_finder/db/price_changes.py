@@ -12,6 +12,7 @@ from home_finder.db.listing_projection import projected_price_range
 from home_finder.db.sql import id_batches
 from home_finder.filters.fit_score import FIT_SCORE_VERSION, compute_fit_score
 from home_finder.logging import get_logger
+from home_finder.models.quality import decode_quality_section
 
 logger = get_logger(__name__)
 
@@ -39,20 +40,26 @@ class PriceChange:
 
 
 async def record_price_changes(
-    conn: aiosqlite.Connection, quotes: Sequence[tuple[str, int, str | None]]
+    conn: aiosqlite.Connection,
+    quotes: Sequence[tuple[str, int, str | None]],
+    *,
+    search_receipts: bool = False,
 ) -> list[PriceChange]:
     """Compare (listing ID, price, source) receipts with known homes in receipt order."""
     known: dict[str, tuple[int, aiosqlite.Row]] = {}
+    prior_quotes: dict[str, int | None] = {}
     for placeholders, batch in id_batches(uid for uid, _, _ in quotes):
         async with conn.execute(
-            f"""SELECT unique_id, price_pcm, source, url, sources, source_urls,
-                       min_price, max_price
-                FROM properties
-                WHERE unique_id IN ({placeholders})""",
+            f"""SELECT p.unique_id, p.price_pcm, p.source, p.url, p.sources, p.source_urls,
+                       p.min_price, p.max_price, s.price_pcm AS prior_quote
+                FROM properties p LEFT JOIN source_listings s
+                  ON s.unique_id = p.unique_id AND s.is_backfilled = 0
+                WHERE p.unique_id IN ({placeholders})""",
             batch,
         ) as cursor:
             for row in await cursor.fetchall():
                 known[row["unique_id"]] = row["price_pcm"], row
+                prior_quotes[row["unique_id"]] = row["prior_quote"]
 
     changes = []
     for uid, price, source in quotes:
@@ -62,6 +69,10 @@ async def record_price_changes(
         if source is not None and source not in {home["source"], "cross_platform"}:
             logger.warning("price_observation_source_mismatch", unique_id=uid)
             continue
+        if search_receipts:
+            if prior_quotes[uid] == price:
+                continue
+            prior_quotes[uid] = price
         if old_price == price:
             continue
         change = PriceChange(uid, old_price, price, source)
@@ -84,7 +95,8 @@ async def _record_revision(
             (price, uid, uid),
         )
     async with conn.execute(
-        "SELECT source, url, price_pcm FROM source_listings WHERE merged_id = ?", (uid,)
+        "SELECT source, url, price_pcm, is_backfilled FROM source_listings WHERE merged_id = ?",
+        (uid,),
     ) as cursor:
         bounds = projected_price_range(home, list(await cursor.fetchall()), price)
 
@@ -131,12 +143,14 @@ async def _refresh_value(conn: aiosqlite.Connection, uid: str, price: int) -> No
         # Some historical assessments stored sections as nested JSON strings.
         # Refresh only the price-dependent section and keep all other evidence.
         if isinstance(analysis, dict) and isinstance(analysis.get("value"), str):
-            section = json.loads(analysis["value"])
-            if isinstance(section, dict):
-                analysis["value"] = section
+            analysis["value"] = decode_quality_section(analysis["value"])
     except (json.JSONDecodeError, TypeError):
         analysis = None
     if not isinstance(analysis, dict) or not isinstance(analysis.get("value"), dict | None):
+        # Preserve the original evidence. Its old score is no longer trustworthy.
+        await conn.execute(
+            "UPDATE quality_analyses SET fit_score=NULL WHERE property_unique_id=?", (uid,)
+        )
         logger.warning("value_recompute_skipped", unique_id=uid, reason="invalid_analysis")
         return
 

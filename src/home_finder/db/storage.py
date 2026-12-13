@@ -47,7 +47,7 @@ from home_finder.db.runs import RunRepository
 from home_finder.db.source_listing_ops import link_source_listings_by_url, retain_source_listings
 from home_finder.db.spend import SpendRepository
 from home_finder.db.sql import id_batches
-from home_finder.db.web_queries import WebQueryService
+from home_finder.db.web_queries import WebQueryService, register_dashboard_functions
 from home_finder.filters.fit_score import compute_fit_score
 from home_finder.logging import get_logger
 from home_finder.models import (
@@ -189,6 +189,7 @@ class PropertyStorage:
                 await _settle(open_connection())
                 assert self._conn is not None
                 self._conn.row_factory = aiosqlite.Row
+                await register_dashboard_functions(self._conn)
                 for pragma in _CONNECTION_PRAGMAS:
                     await _execute_control(self._conn, pragma)
             except BaseException:
@@ -753,7 +754,7 @@ class PropertyStorage:
 
             # Rebuild denormalized caches from source_listings
             cursor = await conn.execute(
-                """SELECT unique_id, source, url, description, price_pcm
+                """SELECT unique_id, source, url, description, price_pcm, is_backfilled
                    FROM source_listings WHERE merged_id = ?
                    ORDER BY last_seen ASC""",
                 (existing_unique_id,),
@@ -775,6 +776,7 @@ class PropertyStorage:
                     row["price_pcm"]
                     for row in rows
                     if row["source"] not in previous_sources
+                    and not row["is_backfilled"]
                     and row["price_pcm"] < home["price_pcm"]
                 ),
                 default=None,
@@ -1138,10 +1140,14 @@ class PropertyStorage:
         if not properties:
             return
         async with self._transaction() as conn:
-            await retain_source_listings(conn, properties)
+            # Read the previous portal quote before replacing it. The selected
+            # rent can be a lower offer from an entirely different portal.
             changes = await record_price_changes(
-                conn, [(p.unique_id, p.price_pcm, p.source.value) for p in properties]
+                conn,
+                [(p.unique_id, p.price_pcm, p.source.value) for p in properties],
+                search_receipts=True,
             )
+            await retain_source_listings(conn, properties, search_receipt=True)
         logger.info("source_listings_upserted", count=len(properties))
         for change in changes:
             change.log()

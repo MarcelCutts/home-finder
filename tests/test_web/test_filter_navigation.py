@@ -153,8 +153,9 @@ async def test_damaged_analysis_only_hides_that_homes_assessment(
         ]
 
 
+@pytest.mark.parametrize("trailing_comma", [False, True])
 async def test_card_and_detail_decode_historical_stringified_sections(
-    storage, client, make_merged_property, make_quality_analysis
+    storage, client, make_merged_property, make_quality_analysis, trailing_comma
 ):
     home = make_merged_property()
     analysis = make_quality_analysis(
@@ -167,6 +168,8 @@ async def test_card_and_detail_decode_historical_stringified_sections(
     historical = analysis.model_dump(mode="json")
     for section in ("space", "value", "kitchen"):
         historical[section] = json.dumps(historical[section])
+        if trailing_comma:
+            historical[section] = historical[section][:-1] + ",}"
     async with storage._transaction() as conn:
         await conn.execute("UPDATE quality_analyses SET analysis_json=?", (json.dumps(historical),))
 
@@ -188,6 +191,38 @@ async def test_card_and_detail_decode_historical_stringified_sections(
     assert refreshed.value.quality_adjusted_rating is None
     assert refreshed.space == analysis.space
     assert refreshed.kitchen == analysis.kitchen
+
+
+async def test_retained_scores_and_value_filters_follow_the_validated_model(
+    storage, make_merged_property, make_quality_analysis
+):
+    home = make_merged_property()
+    await storage.save_merged_property(home)
+    analysis = make_quality_analysis(value={"rating": "good", "quality_adjusted_rating": "poor"})
+    await storage.save_quality_analysis(home.unique_id, analysis)
+    good = PropertyFilter(value_rating="good")
+    assert await storage.web.get_filter_count(good) == 0
+    data = analysis.model_dump(mode="json")
+    data["value"]["quality_adjusted_rating"] = "unknown"
+
+    async def replace_evidence():
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE quality_analyses SET analysis_json=?", (json.dumps(data),))
+
+    await replace_evidence()
+    assert await storage.web.get_filter_count(good) == 1
+    (marker,) = await storage.web.get_map_markers(good)
+    card = await storage.web.get_property_card(home.unique_id)
+    assert card["value_rating"] == marker["value_rating"] == "good"
+    for damaged in ("[]", {"notes": ["wrong type"]}):
+        data["kitchen"] = damaged
+        await replace_evidence()
+        assert await storage.web.get_filter_count(PropertyFilter(processing="assessed")) == 0
+        assert await storage.web.get_filter_count(good) == 0
+        (marker,) = await storage.web.get_map_markers(PropertyFilter())
+        assert not marker["is_assessed"] and marker["fit_score"] is None
+        assert not (await storage.web.get_property_card(home.unique_id))["is_assessed"]
+        assert not (await storage.web.get_property_detail(home.unique_id))["is_assessed"]
 
 
 @pytest.mark.parametrize(

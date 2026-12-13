@@ -333,9 +333,10 @@ class TestGetPriceHistory:
         assert (await storage.get_price_history(merged_a.unique_id))[0]["change_amount"] == -200
         async with storage._read_connection() as conn:
             row = await (
-                await conn.execute("SELECT analysis_json FROM quality_analyses")
+                await conn.execute("SELECT analysis_json, fit_score FROM quality_analyses")
             ).fetchone()
             assert row[0] == damaged
+            assert row[1] is None
 
     @pytest.mark.asyncio
     async def test_empty(self, storage: PropertyStorage, merged_a: MergedProperty) -> None:

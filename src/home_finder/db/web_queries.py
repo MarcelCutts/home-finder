@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
-from pydantic import ValidationError
+from pydantic import HttpUrl, ValidationError
 
 from home_finder.data.location_mappings import resolve_area_outcodes
 from home_finder.db.image_ops import load_property_images
@@ -33,46 +35,80 @@ logger = get_logger(__name__)
 
 # ── Shared SQL fragments for card-format queries ──────────────────────
 
-# A fallback analysis has no overall rating. It must never acquire a fit score
-# merely because the scoring formula supplies defaults for missing observations.
-# A damaged row can retain its score after losing the required observations.
-# Legacy sections may be JSON strings. Card readers validate the full model.
-_REQUIRED_OBSERVATIONS_SQL = " AND ".join(
-    f"""(CASE json_type(q.analysis_json, '$.{name}')
-        WHEN 'object' THEN 1
-        WHEN 'text' THEN json_valid(json_extract(q.analysis_json, '$.{name}'))
-        ELSE 0 END)"""
-    for name in ("kitchen", "condition", "light_space", "space")
-)
-# SQLite's lazy CASE keeps JSON readers off invalid input.
-_ASSESSED_SQL = f"""(CASE
-    WHEN q.fit_score IS NOT NULL AND q.overall_rating BETWEEN 1 AND 5
-         AND json_valid(q.analysis_json) THEN
-        json_type(q.analysis_json, '$.overall_rating') IS 'integer'
-        AND json_extract(q.analysis_json, '$.overall_rating') = q.overall_rating
-        AND json_extract(q.analysis_json, '$.analysis_failure') IS NULL
-        AND json_type(q.analysis_json, '$.summary') IS 'text'
-        AND {_REQUIRED_OBSERVATIONS_SQL}
-    ELSE 0 END)"""
+
+def _read_assessment(raw: str, rating: int) -> PropertyQualityAnalysis | None:
+    """Apply the same historical repairs and strict rating gate on every dashboard path."""
+    try:
+        data = json.loads(raw)
+        if (
+            not isinstance(data, dict)
+            or type(data.get("overall_rating")) is not int
+            or data["overall_rating"] != rating
+            or data.get("analysis_failure") is not None
+        ):
+            return None
+        return PropertyQualityAnalysis.model_validate(data)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _dashboard_fields(raw: str, rating: int) -> str | None:
+    """Only keep fields used in SQL. Never rewrite a historical assessment on read."""
+    analysis = _read_assessment(raw, rating)
+    if analysis is None:
+        return None
+    return analysis.model_dump_json(
+        include={
+            "listing_extraction": {"property_type", "pets_allowed", "broadband_type"},
+            "light_space": {"natural_light", "floor_level"},
+            "flooring_noise": {"building_construction", "hosting_noise_risk"},
+            "bedroom": {"office_separation"},
+            "space": {"hosting_layout", "living_room_sqm", "total_area_sqm"},
+            "kitchen": {"hob_type"},
+            "value": {"rating", "quality_adjusted_rating"},
+            "outdoor_space": True,
+            "highlights": True,
+            "lowlights": True,
+            "one_line": True,
+        }
+    )
+
+
+def _usable_url(value: str) -> bool:
+    try:
+        HttpUrl(value)
+    except ValidationError:
+        return False
+    return True
+
+
+async def register_dashboard_functions(conn: aiosqlite.Connection) -> None:
+    # Cache only within this connection. The raw document and rating form the
+    # key, so edits or a rollback cannot leave stale fields behind.
+    cached = lru_cache(maxsize=2048)(_dashboard_fields)
+
+    def fields(raw: str, rating: int) -> str | None:
+        # Keep unusually large historical documents out of the cache.
+        if not isinstance(raw, str):
+            return None
+        return cached(raw, rating) if len(raw) <= 16384 else _dashboard_fields(raw, rating)
+
+    await conn.create_function("dashboard_fields", 2, fields, deterministic=True)
+    await conn.create_function("usable_url", 1, _usable_url, deterministic=True)
+
+
+_FIELDS_SQL = """(CASE WHEN q.fit_score IS NOT NULL AND q.overall_rating BETWEEN 1 AND 5
+    THEN dashboard_fields(q.analysis_json, q.overall_rating) END)"""
+_ASSESSED_SQL = f"({_FIELDS_SQL} IS NOT NULL)"
 
 
 def _assessment_field(path: str) -> str:
-    """Read a fixed section.field path from a current or stringified section.
-
-    Callers guard the outer document with _ASSESSED_SQL. Only the legacy
-    path needs a second parse. Keep all user-supplied filter values bound.
-    """
-    section, field = path.split(".")
-    nested = f"json_extract(q.analysis_json, '$.{section}')"
-    return f"""(CASE WHEN json_type(q.analysis_json, '$.{section}') = 'text'
-        THEN CASE WHEN json_valid({nested}) THEN json_extract({nested}, '$.{field}') END
-        ELSE json_extract(q.analysis_json, '$.{path}') END)"""
+    """Only callers supply paths. All filter values are bound separately."""
+    return f"json_extract({_FIELDS_SQL}, '$.{path}')"
 
 
-# Cards and fit scoring prefer the quality-adjusted value until a price change
-# clears it, at which point only the unverified research comparison remains.
 _VALUE_RATING_SQL = f"""COALESCE(
-    NULLIF({_assessment_field("value.quality_adjusted_rating")}, ''),
+    {_assessment_field("value.quality_adjusted_rating")},
     {_assessment_field("value.rating")})"""
 
 # Old denormalized zeros mean all type flags were false, which also represented
@@ -96,7 +132,7 @@ _CARD_COLUMNS = f"""
     d.state as discovery_state, d.reason as discovery_reason, d.selection_json,
     (SELECT pi.url FROM property_images pi
      WHERE pi.property_unique_id = p.unique_id
-     AND pi.image_type = 'gallery'
+     AND pi.image_type = 'gallery' AND usable_url(pi.url)
      AND LOWER(pi.url) NOT LIKE '%epc%'
      AND LOWER(pi.url) NOT LIKE '%energy-performance%'
      AND LOWER(pi.url) NOT LIKE '%energy_performance%'
@@ -190,13 +226,9 @@ def _dashboard_property(row: aiosqlite.Row) -> dict[str, Any]:
     parse_json_fields(prop_dict)
     prop_dict["quality_analysis"] = None
     if prop_dict["is_assessed"]:
-        try:
-            prop_dict["quality_analysis"] = PropertyQualityAnalysis.model_validate_json(
-                prop_dict["analysis_json"]
-            )
-        except ValidationError:
-            logger.warning("stored_assessment_invalid", property_id=prop_dict["unique_id"])
-            prop_dict["is_assessed"] = False
+        prop_dict["quality_analysis"] = _read_assessment(
+            prop_dict["analysis_json"], prop_dict["quality_rating"]
+        )
     _add_processing_state(prop_dict)
     _add_notification_state(prop_dict)
     return prop_dict
@@ -344,9 +376,9 @@ def build_filter_clauses(
             if t == PropertyLowlight.NO_OUTDOOR_SPACE:
                 assessment_clauses.append(f"{_OUTDOOR_AVAILABILITY_SQL} = 'no'")
             assessment_clauses.append(
-                "(EXISTS (SELECT 1 FROM json_each(q.analysis_json, '$.highlights') "
+                f"(EXISTS (SELECT 1 FROM json_each({_FIELDS_SQL}, '$.highlights') "
                 "WHERE type='text' AND value=?) "
-                "OR EXISTS (SELECT 1 FROM json_each(q.analysis_json, '$.lowlights') "
+                f"OR EXISTS (SELECT 1 FROM json_each({_FIELDS_SQL}, '$.lowlights') "
                 "WHERE type='text' AND value=?))"
             )
             params.extend([t, t])
@@ -430,9 +462,8 @@ class WebQueryService:
                        p.is_off_market,
                        {_ASSESSED_SQL} as is_assessed,
                        q.overall_rating as quality_rating, q.fit_score,
-                       CASE WHEN {_ASSESSED_SQL} THEN {_VALUE_RATING_SQL} END as value_rating,
-                       CASE WHEN {_ASSESSED_SQL} THEN
-                           json_extract(q.analysis_json, '$.one_line') END as one_line
+                       {_VALUE_RATING_SQL} as value_rating,
+                       {_assessment_field("one_line")} as one_line
                 FROM properties p
                 LEFT JOIN quality_analyses q ON p.unique_id = q.property_unique_id
                 WHERE {where_sql}

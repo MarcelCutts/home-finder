@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
+from pydantic import HttpUrl, ValidationError
 
 from home_finder.db.sql import id_batches
 from home_finder.models import ListingTextEvidence, MergedProperty, PropertySource
@@ -130,13 +131,19 @@ class SourceMembership:
         try:
             names = json.loads(home["sources"] or "[]")
             saved = json.loads(home["source_urls"] or "{}")
-            if (
-                isinstance(names, list)
-                and isinstance(saved, dict)
-                and all(isinstance(url, str) for url in saved.values())
-            ):
+            if isinstance(names, list) and isinstance(saved, dict):
                 platforms = (PropertySource(name).value for name in [canonical, *names, *saved])
-                return cls(tuple(dict.fromkeys(platforms)), {**urls, **saved})
+                valid = True
+                for source, url in saved.items():
+                    try:
+                        HttpUrl(url)
+                    except ValidationError:
+                        # The declaration remains evidence, but it is not a link
+                        # and cannot authorize a destructive membership change.
+                        valid = False
+                    else:
+                        urls[source] = url
+                return cls(tuple(dict.fromkeys(platforms)), urls, valid=valid)
         except (TypeError, ValueError):
             pass
         # Unknown declarations must never grant permission to retire a row.
@@ -154,11 +161,17 @@ class SourceMembership:
         """Overlay current links while retaining portals with no linked row yet."""
         sources = dict.fromkeys(self.sources)
         urls = self.urls.copy()
+        valid = self.valid
         for listing in listings:
             source = listing["source"]
             sources[source] = None
-            urls[source] = listing["url"]
-        return SourceMembership(tuple(sources), urls, self.valid)
+            try:
+                HttpUrl(listing["url"])
+            except ValidationError:
+                valid = False
+            else:
+                urls[source] = listing["url"]
+        return SourceMembership(tuple(sources), urls, valid)
 
 
 def projected_price_range(
@@ -169,10 +182,11 @@ def projected_price_range(
     declared: SourceMembership | None = None,
 ) -> tuple[int, int]:
     """Include the selected price even if a newer quote differs from a cross-platform pick."""
-    prices = [selected_price, *(member["price_pcm"] for member in members)]
-    if not (declared or SourceMembership.from_row(home)).represented_by(members):
-        # A merged home may predate one of its provider rows. Until each link
-        # exists we cannot tell which source contributed the previous extremes.
+    # Migration 004 copied the anchor price into secondary rows. Only real
+    # quotes can account for a legacy extreme, even when every URL is linked.
+    observed = [member for member in members if not member["is_backfilled"]]
+    prices = [selected_price, *(member["price_pcm"] for member in observed)]
+    if not (declared or SourceMembership.from_row(home)).represented_by(observed):
         prices.extend(home[k] for k in ("min_price", "max_price") if home[k] is not None)
     return min(prices), max(prices)
 
@@ -194,7 +208,8 @@ async def refresh_merged_projections(
         ) as cursor:
             homes = await cursor.fetchall()
         async with conn.execute(
-            f"""SELECT merged_id, unique_id, source, url, price_pcm, description, text_json
+            f"""SELECT merged_id, unique_id, source, url, price_pcm, is_backfilled,
+                       description, text_json
                 FROM source_listings
                 WHERE merged_id IN ({placeholders}) ORDER BY merged_id, last_seen, unique_id""",
             batch,
@@ -214,10 +229,8 @@ async def refresh_merged_projections(
                 home["source_text_json"],
             ):
                 updates.append(projected)
-            # A secondary receipt can change the range without a price revision.
-            if observed_ids and any(
-                m["unique_id"] != uid and m["unique_id"] in observed_ids for m in members
-            ):
+            # Either portal can converge on the selected rent without a revision.
+            if observed_ids and any(m["unique_id"] in observed_ids for m in members):
                 bounds = projected_price_range(home, members, home["price_pcm"])
                 if bounds != (home["min_price"], home["max_price"]):
                     ranges.append((*bounds, uid))
