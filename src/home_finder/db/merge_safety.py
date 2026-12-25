@@ -9,6 +9,8 @@ from collections.abc import Iterable
 
 import aiosqlite
 
+from home_finder.db.listing_projection import SourceMembership
+
 _PROTECTED_CHILDREN = (
     ("property_images", "property_unique_id"),
     ("quality_analyses", "property_unique_id"),
@@ -60,6 +62,16 @@ async def staging_blockers(
                 reasons.append("user_state")
             if row["analysis_attempts"]:
                 reasons.append("analysis_attempts")
+            if not reasons:
+                # Retirement moves provider rows, not the donor's projection.
+                # A portal retained only in legacy JSON would otherwise vanish.
+                async with conn.execute(
+                    "SELECT source, url FROM source_listings WHERE merged_id=? OR unique_id=?",
+                    (uid, uid),
+                ) as cur:
+                    members = list(await cur.fetchall())
+                if not SourceMembership.from_row(row).represented_by(members):
+                    reasons.append("unrepresented_source_listing")
         for table, column in _PROTECTED_CHILDREN:
             async with conn.execute(
                 f"SELECT 1 FROM {table} WHERE {column} = ? LIMIT 1", (uid,)

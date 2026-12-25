@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
-from pydantic import HttpUrl
+from pydantic import HttpUrl, ValidationError
 
 from home_finder.logging import get_logger
 from home_finder.models import (
@@ -15,6 +15,7 @@ from home_finder.models import (
     MergedProperty,
     Property,
     PropertyImage,
+    PropertySource,
 )
 from home_finder.models.listing_text import merge_listing_text
 from home_finder.scrapers.detail_fetcher import DetailFetcher
@@ -122,6 +123,62 @@ def _detect_epc_in_gallery(
     return [im for j, im in enumerate(images) if j not in epc_indices]
 
 
+async def _prepare_detail_image(
+    detail_fetcher: DetailFetcher,
+    url: str,
+    *,
+    source: PropertySource,
+    property_id: str,
+    image_type: Literal["gallery", "floorplan"],
+    index: int,
+    data_dir: str | None,
+) -> PropertyImage | None:
+    """Skip a bad media URL independently of the other evidence on the page."""
+    try:
+        normalized = HttpUrl(url)
+    except ValidationError:
+        logger.warning(
+            "image_url_rejected",
+            property_id=property_id,
+            source=source.value,
+            image_type=image_type,
+            index=index,
+            reason="invalid_http_url",
+        )
+        return None
+
+    if image_type == "floorplan" and not is_valid_image_url(url):
+        logger.warning(
+            "floorplan_url_rejected",
+            property_id=property_id,
+            url=url,
+            reason="failed_image_url_validation",
+        )
+        return None
+
+    if data_dir:
+        path = get_cached_image_path(data_dir, property_id, str(normalized), image_type, index)
+        if not path.is_file():
+            data = await detail_fetcher.download_image_bytes(url)
+            if not data:
+                logger.warning(
+                    "image_download_skipped",
+                    property_id=property_id,
+                    url=url,
+                    image_type=image_type,
+                    index=index,
+                )
+                return None
+            save_image_bytes(path, data)
+
+    return PropertyImage(
+        url=normalized,
+        source=source,
+        image_type=image_type,
+        floorplan_origin="source_declared" if image_type == "floorplan" else "unknown",
+    )
+
+
 async def _enrich_single(
     merged: MergedProperty,
     detail_fetcher: DetailFetcher,
@@ -161,114 +218,65 @@ async def _enrich_single(
             try:
                 detail_data = await detail_fetcher.fetch_detail_page(temp_prop)
 
-                if detail_data:
-                    observed_at = datetime.now(UTC)
-                    evidence = ListingTextEvidence.observed(
-                        observed_at=observed_at,
-                        description=detail_data.description,
-                        features=detail_data.features,
+                if detail_data is None:
+                    continue
+
+                observed_at = datetime.now(UTC)
+                evidence = ListingTextEvidence.observed(
+                    observed_at=observed_at,
+                    description=detail_data.description,
+                    features=detail_data.features,
+                )
+                source_text[source] = merge_listing_text(
+                    source_text.get(source, ListingTextEvidence()), evidence
+                )
+                # Preserve accepted current text before image downloads can
+                # fail or cancellation can discard the in-memory enrichment.
+                if storage is not None:
+                    await storage.update_source_text(temp_prop.unique_id, evidence)
+
+                # Backfill coordinates/postcode from detail page (Rightmove especially)
+                if (
+                    "latitude" not in canon_updates
+                    and prop.latitude is None
+                    and detail_data.latitude is not None
+                    and detail_data.longitude is not None
+                ):
+                    canon_updates["latitude"] = detail_data.latitude
+                    canon_updates["longitude"] = detail_data.longitude
+                if "postcode" not in canon_updates and detail_data.postcode:
+                    current_pc = prop.postcode or ""
+                    if not current_pc or is_outcode(current_pc):
+                        canon_updates["postcode"] = detail_data.postcode
+
+                # First non-null floor area wins
+                if floor_area_sqm is None and detail_data.floor_area_sqm:
+                    floor_area_sqm = detail_data.floor_area_sqm
+                    floor_area_source = detail_data.floor_area_source
+
+                for idx, img_url in enumerate(detail_data.gallery_urls or []):
+                    image = await _prepare_detail_image(
+                        detail_fetcher,
+                        img_url,
+                        source=source,
+                        property_id=merged.unique_id,
+                        image_type="gallery",
+                        index=idx,
+                        data_dir=data_dir,
                     )
-                    source_text[source] = merge_listing_text(
-                        source_text.get(source, ListingTextEvidence()), evidence
+                    if image is not None:
+                        all_images.append(image)
+
+                if detail_data.floorplan_url and floorplan_image is None:
+                    floorplan_image = await _prepare_detail_image(
+                        detail_fetcher,
+                        detail_data.floorplan_url,
+                        source=source,
+                        property_id=merged.unique_id,
+                        image_type="floorplan",
+                        index=0,
+                        data_dir=data_dir,
                     )
-                    # Preserve accepted current text before image downloads can
-                    # fail or cancellation can discard the in-memory enrichment.
-                    if storage is not None:
-                        await storage.update_source_text(temp_prop.unique_id, evidence)
-
-                    if detail_data.gallery_urls:
-                        for idx, img_url in enumerate(detail_data.gallery_urls):
-                            normalized_url = str(HttpUrl(img_url))
-                            # Download and cache image bytes first
-                            cached = True  # default when caching disabled (data_dir=None)
-                            if data_dir:
-                                cache_path = get_cached_image_path(
-                                    data_dir, merged.unique_id, normalized_url, "gallery", idx
-                                )
-                                if not cache_path.is_file():
-                                    img_bytes = await detail_fetcher.download_image_bytes(img_url)
-                                    if img_bytes:
-                                        save_image_bytes(cache_path, img_bytes)
-                                    else:
-                                        cached = False
-                                        logger.warning(
-                                            "image_download_skipped",
-                                            property_id=merged.unique_id,
-                                            url=img_url,
-                                            image_type="gallery",
-                                            index=idx,
-                                        )
-                            # Only create PropertyImage if file exists on disk
-                            # (or caching disabled — data_dir=None)
-                            if cached:
-                                all_images.append(
-                                    PropertyImage(
-                                        url=HttpUrl(normalized_url),
-                                        source=source,
-                                        image_type="gallery",
-                                    )
-                                )
-
-                    if detail_data.floorplan_url and not floorplan_image:
-                        if is_valid_image_url(detail_data.floorplan_url):
-                            normalized_fp_url = str(HttpUrl(detail_data.floorplan_url))
-                            fp_cached = True
-                            if data_dir:
-                                cache_path = get_cached_image_path(
-                                    data_dir,
-                                    merged.unique_id,
-                                    normalized_fp_url,
-                                    "floorplan",
-                                    0,
-                                )
-                                if not cache_path.is_file():
-                                    fp_bytes = await detail_fetcher.download_image_bytes(
-                                        detail_data.floorplan_url
-                                    )
-                                    if fp_bytes:
-                                        save_image_bytes(cache_path, fp_bytes)
-                                    else:
-                                        fp_cached = False
-                                        logger.warning(
-                                            "image_download_skipped",
-                                            property_id=merged.unique_id,
-                                            url=detail_data.floorplan_url,
-                                            image_type="floorplan",
-                                            index=0,
-                                        )
-                            if fp_cached:
-                                floorplan_image = PropertyImage(
-                                    url=HttpUrl(normalized_fp_url),
-                                    source=source,
-                                    image_type="floorplan",
-                                    floorplan_origin="source_declared",
-                                )
-                        else:
-                            logger.warning(
-                                "floorplan_url_rejected",
-                                property_id=merged.unique_id,
-                                url=detail_data.floorplan_url,
-                                reason="failed_image_url_validation",
-                            )
-
-                    # Backfill coordinates/postcode from detail page (Rightmove especially)
-                    if (
-                        "latitude" not in canon_updates
-                        and not prop.latitude
-                        and detail_data.latitude
-                        and detail_data.longitude
-                    ):
-                        canon_updates["latitude"] = detail_data.latitude
-                        canon_updates["longitude"] = detail_data.longitude
-                    if "postcode" not in canon_updates and detail_data.postcode:
-                        current_pc = prop.postcode or ""
-                        if not current_pc or is_outcode(current_pc):
-                            canon_updates["postcode"] = detail_data.postcode
-
-                    # First non-null floor area wins
-                    if floor_area_sqm is None and detail_data.floor_area_sqm:
-                        floor_area_sqm = detail_data.floor_area_sqm
-                        floor_area_source = detail_data.floor_area_source
 
             except Exception as exc:
                 # Keep text already received from this source and continue with
@@ -360,7 +368,11 @@ async def _load_cached_property(
     canonical = merged.canonical
     if db_prop is not None:
         updates: dict[str, float | str] = {}
-        if not canonical.latitude and db_prop.latitude and db_prop.longitude:
+        if (
+            canonical.latitude is None
+            and db_prop.latitude is not None
+            and db_prop.longitude is not None
+        ):
             updates["latitude"] = db_prop.latitude
             updates["longitude"] = db_prop.longitude
         if (

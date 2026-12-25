@@ -77,7 +77,7 @@ async def process_initial_assessments(
 
     Properties are saved to DB *before* analysis starts (with notification_status
     'pending_analysis'). If the process crashes mid-analysis, the next run picks
-    them up via get_pending_analysis_properties().
+    them up from the pending assessment queue.
 
     Args:
         batch: Candidates prepared for initial assessment.
@@ -118,11 +118,14 @@ async def process_initial_assessments(
     if reset_count:
         logger.info("reset_failed_analyses_for_retry", count=reset_count)
 
-    # Load pending initial assessments from interrupted or deferred work.
-    pending_from_prev = await storage.processing.get_pending_analysis_properties(
-        exclude_ids=proposed_ids
+    # Recovery takes the first of each pair, plus any slots discovery cannot fill.
+    # Count the whole queue for reporting, but hydrate only homes we can admit.
+    max_per_run = settings.max_initial_analyses_per_run
+    retry_limit = max((max_per_run + 1) // 2, max_per_run - len(accepted_candidates))
+    pending = await storage.processing.pending_analysis_batch(
+        exclude_ids=proposed_ids, limit=retry_limit
     )
-    retried = list(pending_from_prev)
+    retried = pending.properties
     if retried:
         logger.info("retrying_pending_analysis_from_previous_run", count=len(retried))
 
@@ -135,15 +138,15 @@ async def process_initial_assessments(
         if item is not None
     ]
 
-    max_per_run = settings.max_initial_analyses_per_run
-    if len(all_to_analyze) > max_per_run:
+    total = pending.total + len(accepted_candidates)
+    if total > max_per_run:
         logger.warning(
             "analysis_budget_cap_applied",
-            total=len(all_to_analyze),
+            total=total,
             cap=max_per_run,
-            deferred=len(all_to_analyze) - max_per_run,
+            deferred=total - max_per_run,
         )
-        summary.deferred += len(all_to_analyze) - max_per_run
+        summary.deferred += total - max_per_run
         all_to_analyze = all_to_analyze[:max_per_run]
 
     if not all_to_analyze:
@@ -196,12 +199,6 @@ async def process_initial_assessments(
                                 {"reason": "spend_" + exc.reason},
                             )
                         )
-                    raise
-                except APIUnavailableError:
-                    # Account/provider failure does not demonstrate a bad home.
-                    raise
-                except Exception:
-                    await storage.processing.record_analysis_failure(merged.unique_id)
                     raise
             return AnalysisOutcome(merged, AnalysisDisposition.SKIPPED, reason="not_configured")
 
@@ -277,7 +274,7 @@ async def process_initial_assessments(
             else:
                 summary.assessed += 1
 
-        async def _record_timeout(property_id: str) -> None:
+        async def _record_failure(property_id: str) -> None:
             await storage.processing.record_analysis_failure(property_id)
 
         def count_failure() -> None:
@@ -294,7 +291,7 @@ async def process_initial_assessments(
             per_property_timeout=settings.property_analysis_timeout,
             breaker_log_event="api_circuit_breaker_activated",
             error_log_event="property_processing_failed",
-            on_timeout=_record_timeout if analyzer is not None else None,
+            on_failure=_record_failure if analyzer is not None else None,
             on_error=count_failure,
             on_deferred=count_deferral,
         )
@@ -335,7 +332,7 @@ async def run_concurrent_analysis(
     per_property_timeout: float | None = None,
     on_error: Callable[[], None] | None = None,
     on_deferred: Callable[[], None] | None = None,
-    on_timeout: Callable[[str], Awaitable[None]] | None = None,
+    on_failure: Callable[[str], Awaitable[None]] | None = None,
     breaker_log_event: str = "api_circuit_breaker_activated",
     error_log_event: str = "analysis_failed",
 ) -> int:
@@ -352,6 +349,7 @@ async def run_concurrent_analysis(
         per_property_timeout: Max wall-clock seconds per property (including SDK
             retries). None disables the timeout.
         on_error: Optional sync callback invoked on per-property errors.
+        on_failure: Persist a failed attempt once after leaving the timeout scope.
         breaker_log_event: Log event name for circuit breaker activation.
         error_log_event: Log event name for per-property errors.
 
@@ -369,12 +367,9 @@ async def run_concurrent_analysis(
             if provider_unavailable.is_set():
                 raise SpendDeferred("provider_unavailable")
             t0 = asyncio.get_running_loop().time()
+            deadline = asyncio.timeout(per_property_timeout)
             try:
-                if per_property_timeout is not None:
-                    result = await asyncio.wait_for(
-                        analyze_fn(merged), timeout=per_property_timeout
-                    )
-                else:
+                async with deadline:
                     result = await analyze_fn(merged)
                 analysis = result.assessment
                 if analysis is not None and analysis.analysis_failure is not None:
@@ -397,7 +392,15 @@ async def run_concurrent_analysis(
                 # starts while the result collector notices the failure.
                 provider_unavailable.set()
                 raise
-            except TimeoutError:
+            except (SpendDeferred, _AnalysisExhausted):
+                raise
+            except Exception as exc:
+                # The provider deadline must never interrupt a failure commit.
+                # Both a provider exception and an expired deadline count once.
+                if on_failure:
+                    await on_failure(merged.unique_id)
+                if not (isinstance(exc, TimeoutError) and deadline.expired()):
+                    raise
                 elapsed = asyncio.get_running_loop().time() - t0
                 logger.warning(
                     "property_analysis_wall_clock_timeout",
@@ -414,8 +417,6 @@ async def run_concurrent_analysis(
             try:
                 outcome = await coro
             except _PropertyTimeoutError as e:
-                if on_timeout:
-                    await on_timeout(e.property_id)
                 logger.warning(
                     "property_skipped_wall_clock_timeout",
                     property_id=e.property_id,

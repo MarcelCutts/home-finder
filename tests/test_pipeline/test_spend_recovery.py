@@ -12,6 +12,7 @@ from home_finder.config import Settings
 from home_finder.db import PropertyStorage
 from home_finder.db.spend import SpendRepository
 from home_finder.models.spend import ConfirmedCost, SpendDeferred, usd_text
+from home_finder.pipeline.contracts import ReanalysisSummary
 from home_finder.pipeline.flow import run_pipeline
 from home_finder.pipeline.reanalysis import run_reanalysis
 from home_finder.pipeline.run_lock import (
@@ -174,21 +175,21 @@ asyncio.run(run())
             rows = list((await ledger(storage)).values())
         assert [row["state"] for row in rows] == ["released", "unknown"]
         assert rows[1]["accounted_nanousd"] is None
-        return []
+        return ReanalysisSummary() if entry is run_reanalysis else []
 
-    with (
-        patch("home_finder.pipeline.flow._run_pipeline_with_storage", side_effect=check_recovered),
-        patch(
-            "home_finder.db.processing_repo.ProcessingRepository.get_reanalysis_queue",
-            side_effect=check_recovered,
-        ),
-    ):
+    target = (
+        "home_finder.pipeline.reanalysis.process_reanalysis_queue"
+        if entry is run_reanalysis
+        else "home_finder.pipeline.flow._run_pipeline_with_storage"
+    )
+    with patch(target, side_effect=check_recovered) as work:
         await entry(settings)
         async with PropertyStorage(str(path)) as storage:
             before = await ledger(storage)
         await entry(settings)
         async with PropertyStorage(str(path)) as storage:
             assert await ledger(storage) == before
+        assert work.await_count == 2
 
 
 async def test_cancelled_recovery_rolls_back_both_transitions(tmp_path, monkeypatch):

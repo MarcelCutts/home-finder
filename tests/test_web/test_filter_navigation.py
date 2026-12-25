@@ -2,13 +2,227 @@
 
 import json
 from datetime import UTC, datetime
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from bs4 import BeautifulSoup
 
 from home_finder.models import UserStatus
+from home_finder.utils.image_cache import get_cache_dir, save_image_bytes
+from home_finder.web import routes
 from home_finder.web.filters import PropertyFilter
+
+
+@pytest.mark.parametrize("headers", [{}, {"HX-Request": "true"}])
+async def test_map_markers_share_rendered_card_lookups(
+    storage, client, make_merged_property, tmp_path, monkeypatch, headers
+):
+    """A second page of markers needs no cache reads until a card is pinned."""
+    client.app.state.settings.database_path = str(tmp_path / "fixture.db")
+    ids = []
+    for i in range(26):
+        home = make_merged_property(price_pcm=1700 + i, image_url=f"https://example.org/{i}.jpg")
+        await storage.save_merged_property(home)
+        ids.append(home.unique_id)
+    cache = get_cache_dir(str(tmp_path), ids[-1])
+    save_image_bytes(cache / "gallery_000_aabbccdd.jpg", b"original")
+    save_image_bytes(cache / "thumb_gallery_000_aabbccdd.jpg", b"thumbnail")
+
+    lookups = []
+    resolve = routes._resolve_cached_thumbnail
+
+    def record_lookup(unique_id, image_url, data_dir):
+        lookups.append(unique_id)
+        if unique_id == ids[0]:
+            raise FileNotFoundError("cache cleared during lookup")
+        return resolve(unique_id, image_url, data_dir)
+
+    monkeypatch.setattr(routes, "_resolve_cached_thumbnail", record_lookup)
+    response = client.get("/?sort=price_asc", headers=headers)
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    assert page.select_one("img.card-image")["src"] == "https://example.org/0.jpg"
+    markers = json.loads(page.select_one("#properties-map-data").get_text())
+    assert {row["id"] for row in markers} == set(ids)
+    assert lookups == ids[:24]
+
+    pinned = client.get(f"/property/{ids[-1]}/card")
+    assert pinned.status_code == 200
+    image = BeautifulSoup(pinned.text, "html.parser").select_one("img.card-image")
+    assert client.get(image["src"]).content == b"thumbnail"
+    assert lookups == [*ids[:24], ids[-1]]
+
+
+async def test_area_matches_whole_outcodes_and_configured_boroughs(storage, make_merged_property):
+    for name, postcode in [
+        ("partial", "N1"),
+        ("full", " n1 4aa "),
+        ("different", "N10 1AA"),
+        ("hackney", "E8"),
+        ("unknown", None),
+    ]:
+        await storage.save_merged_property(make_merged_property(source_id=name, postcode=postcode))
+
+    for area, expected in [
+        ("n1", {"partial", "full"}),
+        ("HACKNEY", {"partial", "full", "hackney"}),
+        ("N%", set()),
+    ]:
+        filters = PropertyFilter(area=area)
+        rows, total = await storage.web.get_properties_paginated(filters)
+        ids = {f"openrent:{name}" for name in expected}
+        assert {row["unique_id"] for row in rows} == ids
+        assert {row["id"] for row in await storage.web.get_map_markers(filters)} == ids
+        assert total == await storage.web.get_filter_count(filters) == len(ids)
+
+
+async def test_value_filter_and_markers_follow_the_card_rating(
+    storage, make_merged_property, make_quality_analysis
+):
+    for name, adjusted in [("adjusted", "poor"), ("comparison", None)]:
+        home = make_merged_property(source_id=name)
+        await storage.save_merged_property(home)
+        await storage.save_quality_analysis(
+            home.unique_id,
+            make_quality_analysis(
+                value={"rating": "excellent", "quality_adjusted_rating": adjusted}
+            ),
+        )
+    for rating, name in [("poor", "adjusted"), ("excellent", "comparison")]:
+        filters = PropertyFilter(value_rating=rating)
+        rows, total = await storage.web.get_properties_paginated(filters)
+        markers = await storage.web.get_map_markers(filters)
+        assert total == await storage.web.get_filter_count(filters) == len(markers) == 1
+        assert rows[0]["unique_id"] == markers[0]["id"] == f"openrent:{name}"
+        assert rows[0]["value_rating"] == markers[0]["value_rating"] == rating
+
+
+@pytest.mark.parametrize(
+    ("broken", "cached_score"),
+    [
+        ("{", None),
+        ("{", 99),
+        ("[]", 99),
+        ("null", 99),
+        ('{"overall_rating":"4"}', 99),
+        ('{"overall_rating":4,"summary":"Missing the observations"}', 99),
+    ],
+)
+async def test_damaged_analysis_only_hides_that_homes_assessment(
+    storage, client, make_merged_property, make_quality_analysis, broken, cached_score
+):
+    for name in ["healthy", "damaged"]:
+        home = make_merged_property(source_id=name)
+        await storage.save_merged_property(home)
+        await storage.save_quality_analysis(
+            home.unique_id,
+            make_quality_analysis(
+                highlights=["Gas hob"], value={"rating": "good"}, space={"total_area_sqm": 60}
+            ),
+        )
+    async with storage._transaction() as conn:
+        await conn.execute(
+            "UPDATE quality_analyses SET analysis_json=?, fit_score=? "
+            "WHERE property_unique_id='openrent:damaged'",
+            (broken, cached_score),
+        )
+
+    response = client.get("/")
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    markers = {row["id"]: row for row in json.loads(page.select_one("#properties-map-data").text)}
+    assert markers["openrent:healthy"]["is_assessed"]
+    damaged = markers["openrent:damaged"]
+    assert not damaged["is_assessed"]
+    assert damaged["fit_score"] is damaged["value_rating"] is damaged["one_line"] is None
+    assert await storage.web.get_filter_count(PropertyFilter(processing="unassessed")) == 1
+    detail = await storage.web.get_property_detail("openrent:damaged")
+    assert not detail["is_assessed"] and detail["quality_analysis"] is None
+
+    for filters in [
+        PropertyFilter(min_fit_score=0),
+        PropertyFilter(value_rating="good", tags=["Gas hob"]),
+        PropertyFilter(min_floor_area_sqm=50),
+    ]:
+        rows, total = await storage.web.get_properties_paginated(filters)
+        assert total == await storage.web.get_filter_count(filters) == 1
+        assert [row["unique_id"] for row in rows] == ["openrent:healthy"]
+        assert [row["id"] for row in await storage.web.get_map_markers(filters)] == [
+            "openrent:healthy"
+        ]
+
+
+@pytest.mark.parametrize("trailing_comma", [False, True])
+async def test_card_and_detail_decode_historical_stringified_sections(
+    storage, client, make_merged_property, make_quality_analysis, trailing_comma
+):
+    home = make_merged_property()
+    analysis = make_quality_analysis(
+        space={"total_area_sqm": 65, "living_room_sqm": 21},
+        value={"rating": "good", "quality_adjusted_rating": "poor"},
+        kitchen={"hob_type": "gas"},
+    )
+    await storage.save_merged_property(home)
+    await storage.save_quality_analysis(home.unique_id, analysis)
+    historical = analysis.model_dump(mode="json")
+    for section in ("space", "value", "kitchen"):
+        historical[section] = json.dumps(historical[section])
+        if trailing_comma:
+            historical[section] = historical[section][:-1] + ",}"
+    async with storage._transaction() as conn:
+        await conn.execute("UPDATE quality_analyses SET analysis_json=?", (json.dumps(historical),))
+
+    card = await storage.web.get_property_card(home.unique_id)
+    detail = await storage.web.get_property_detail(home.unique_id)
+    assert card["quality_analysis"] == detail["quality_analysis"]
+    assert card["floor_area_sqm"] == 65
+    assert card["floor_area_source"] == "estimated"
+    filters = PropertyFilter(
+        min_floor_area_sqm=60, min_living_room_sqm=20, value_rating="poor", hob_type="gas"
+    )
+    assert await storage.web.get_filter_count(filters) == 1
+    (marker,) = await storage.web.get_map_markers(filters)
+    assert marker["value_rating"] == card["value_rating"] == "poor"
+    assert client.get("/").status_code == 200
+
+    await storage.detect_and_record_price_change(home.unique_id, 1600)
+    refreshed = await storage.get_quality_analysis(home.unique_id)
+    assert refreshed.value.quality_adjusted_rating is None
+    assert refreshed.space == analysis.space
+    assert refreshed.kitchen == analysis.kitchen
+
+
+async def test_retained_scores_and_value_filters_follow_the_validated_model(
+    storage, make_merged_property, make_quality_analysis
+):
+    home = make_merged_property()
+    await storage.save_merged_property(home)
+    analysis = make_quality_analysis(value={"rating": "good", "quality_adjusted_rating": "poor"})
+    await storage.save_quality_analysis(home.unique_id, analysis)
+    good = PropertyFilter(value_rating="good")
+    assert await storage.web.get_filter_count(good) == 0
+    data = analysis.model_dump(mode="json")
+    data["value"]["quality_adjusted_rating"] = "unknown"
+
+    async def replace_evidence():
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE quality_analyses SET analysis_json=?", (json.dumps(data),))
+
+    await replace_evidence()
+    assert await storage.web.get_filter_count(good) == 1
+    (marker,) = await storage.web.get_map_markers(good)
+    card = await storage.web.get_property_card(home.unique_id)
+    assert card["value_rating"] == marker["value_rating"] == "good"
+    for damaged in ("[]", {"notes": ["wrong type"]}):
+        data["kitchen"] = damaged
+        await replace_evidence()
+        assert await storage.web.get_filter_count(PropertyFilter(processing="assessed")) == 0
+        assert await storage.web.get_filter_count(good) == 0
+        (marker,) = await storage.web.get_map_markers(PropertyFilter())
+        assert not marker["is_assessed"] and marker["fit_score"] is None
+        assert not (await storage.web.get_property_card(home.unique_id))["is_assessed"]
+        assert not (await storage.web.get_property_detail(home.unique_id))["is_assessed"]
 
 
 @pytest.mark.parametrize(
@@ -120,8 +334,13 @@ async def test_pagination_preserves_all_filters_and_fetches_the_clamped_page(
     expected_params["page"] = ["2"]
     assert parse_qs(urlsplit(next_url).query) == expected_params
 
-    for query in [next_url, next_url.replace("page=2", "page=999")]:
-        response = client.get("/" + query, headers={"HX-Request": "true"})
+    for requested in [2, 999, 10**30]:
+        query = next_url.replace("page=2", f"page={requested}")
+        with patch.object(
+            storage.web, "get_properties_paginated", wraps=storage.web.get_properties_paginated
+        ) as fetch:
+            response = client.get("/" + query, headers={"HX-Request": "true"})
+        fetch.assert_awaited_once()
         assert response.status_code == 200
         page = BeautifulSoup(response.text, "html.parser")
         assert {card["data-property-id"] for card in page.select(".property-card")} == set(ids[24:])

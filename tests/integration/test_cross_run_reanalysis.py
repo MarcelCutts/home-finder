@@ -109,13 +109,15 @@ async def test_second_run_merges_new_source_and_reassesses_the_delivered_home(
     with pipeline_boundaries(assess=lambda merged, **kw: (merged, next(assessments))) as boundaries:
         boundaries.scrape.side_effect = [([rightmove], []), ([zoopla], [])]
         await run_pipeline(analysis_settings)
+        async with PropertyStorage(analysis_settings.database_path) as storage:
+            assert (await storage.deliveries.report())["counts"] == {"complete": 1}
         await run_pipeline(analysis_settings)
 
     first, second = [call.args[0] for call in boundaries.analyzer.analyze_single_merged.mock_calls]
     assert first.sources == (PropertySource.RIGHTMOVE,)
     assert set(second.sources) == {PropertySource.RIGHTMOVE, PropertySource.ZOOPLA}
     # Only the first run's discovery reaches the notifier.
-    assert boundaries.notifier.send_merged_property_notification.call_count == 1
+    boundaries.notifier.send_merged_property_notification.assert_awaited_once()
     async with PropertyStorage(analysis_settings.database_path) as storage:
         assert await storage.web.get_property_count() == 1
         assert await stored_sources(storage, rightmove.unique_id) == {"rightmove", "zoopla"}

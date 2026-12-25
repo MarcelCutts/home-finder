@@ -1,6 +1,7 @@
 """Real storage and orchestration; external effects are replaced at their boundaries."""
 
 import asyncio
+import sqlite3
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +10,7 @@ from pydantic import SecretStr
 
 from home_finder.config import Settings
 from home_finder.models import ListingTextEvidence, PropertySource
+from home_finder.pipeline.candidates import prepare_candidates
 from home_finder.pipeline.collection import collect_listings
 from home_finder.pipeline.flow import _run_pipeline_with_storage
 from home_finder.scrapers.base import ScrapeResult
@@ -100,6 +102,88 @@ async def test_known_quote_refreshes_before_criteria_without_analysis(
     assert latest["new_count"] == latest["analyzed_count"] == 0
     assert len(await rows(storage, "scraper_runs")) == 2
     quality.assert_not_called()
+
+
+async def test_received_batch_is_written_once_including_known_and_over_cap_listings(
+    settings, storage, boundaries, make_property
+):
+    scraper, _, _ = boundaries
+    known = [make_property(price_pcm=1900) for _ in range(12)]
+    for prop in known:
+        await storage.save_property(prop)
+    observed = [*known[:-1], known[-1].model_copy(update={"price_pcm": 1750})]
+    scraper.scrape.return_value = ScrapeResult(
+        properties=known[:4], observations=observed, pages_fetched=1
+    )
+    statements = []
+    conn = await storage._get_connection()
+    await conn.set_trace_callback(statements.append)
+    try:
+        batch = await prepare_candidates(settings, storage, only_scrapers={"openrent"})
+    finally:
+        await conn.set_trace_callback(None)
+
+    assert not batch.candidates
+    assert batch.progress.observed_listing_count == 12
+    assert batch.progress.criteria_passed_count == 4
+    assert (await storage.get_property(known[-1].unique_id)).property.price_pcm == 1750
+    queries = [" ".join(sql.upper().split()) for sql in statements]
+    assert queries.count("COMMIT") == 1
+    assert sum(sql.startswith("INSERT INTO SOURCE_LISTINGS ") for sql in queries) == 12
+    # No per-listing reads to refresh the text and check an unchanged quote.
+    assert sum(sql.startswith("SELECT ") for sql in queries) < len(known)
+
+
+async def test_history_failure_rolls_back_received_area_but_keeps_previous_area(
+    settings, storage, boundaries, make_property
+):
+    scraper, _, _ = boundaries
+    settings.search_areas = "e8,n1"
+    earlier = make_property()
+    known = make_property(price_pcm=1900, description="Original")
+    await storage.save_property(known)
+    await storage.mark_notified(known.unique_id)
+    changed = known.model_copy(update={"price_pcm": 1750, "title": "Reduced"})
+    extra = make_property()
+    scraper.scrape.side_effect = [
+        ScrapeResult(properties=[earlier], pages_fetched=1),
+        ScrapeResult(properties=[extra, changed], pages_fetched=1),
+    ]
+    async with storage._transaction() as conn:
+        await conn.execute("""CREATE TRIGGER fail_price BEFORE INSERT ON notification_deliveries
+            WHEN NEW.kind='price_drop' BEGIN SELECT RAISE(ABORT, 'price failed'); END""")
+
+    with pytest.raises(sqlite3.IntegrityError, match="price failed"):
+        await collect_listings(settings, storage, only_scrapers={"openrent"})
+
+    sources = {row["unique_id"]: row for row in await rows(storage, "source_listings")}
+    assert set(sources) == {earlier.unique_id, known.unique_id}
+    assert sources[known.unique_id]["title"] == known.title
+    assert sources[known.unique_id]["price_pcm"] == known.price_pcm
+    assert (await storage.get_property(known.unique_id)).property.price_pcm == known.price_pcm
+    assert await rows(storage, "price_history") == []
+    assert await rows(storage, "notification_deliveries") == []
+
+
+async def test_selected_fallback_cannot_reverse_newer_receipts(settings, storage, make_property):
+    first, other = make_property(price_pcm=1900), make_property()
+    await storage.save_property(first)
+    newer = first.model_copy(update={"price_pcm": 1800})
+
+    async def partial_adapter(*, on_observations, **kwargs):
+        await on_observations([first])
+        await on_observations([newer])
+        return [first, other], []
+
+    with patch("home_finder.pipeline.collection.scrape_all_platforms", side_effect=partial_adapter):
+        result = await collect_listings(settings, storage)
+    assert result.listings == [newer, other]
+    assert (await storage.get_property(first.unique_id)).property.price_pcm == 1800
+    assert len(await storage.get_price_history(first.unique_id)) == 1
+    assert {r["unique_id"] for r in await rows(storage, "source_listings")} == {
+        first.unique_id,
+        other.unique_id,
+    }
 
 
 async def test_cap_retains_extra_observations_and_counts_only_attempted_area(
@@ -285,14 +369,14 @@ async def test_cancel_during_observation_write_finishes_received_facts(
     prop = make_property()
     scraper.scrape.return_value = ScrapeResult(properties=[prop], pages_fetched=1)
     writing, release = asyncio.Event(), asyncio.Event()
-    original_upsert = storage.upsert_source_listings
+    original_write = storage.record_search_observations
 
-    async def blocked_upsert(properties):
+    async def blocked_write(properties):
         writing.set()
         await release.wait()
-        return await original_upsert(properties)
+        return await original_write(properties)
 
-    with patch.object(storage, "upsert_source_listings", side_effect=blocked_upsert):
+    with patch.object(storage, "record_search_observations", side_effect=blocked_write):
         task = asyncio.create_task(run(settings, storage))
         await asyncio.wait_for(writing.wait(), 2)
         task.cancel()
@@ -311,7 +395,9 @@ async def test_observation_storage_failure_is_not_swallowed_as_scraper_failure(
     scraper, _, _ = boundaries
     scraper.scrape.return_value = ScrapeResult(properties=[make_property()], pages_fetched=1)
     with (
-        patch.object(storage, "upsert_source_listings", side_effect=RuntimeError("write failed")),
+        patch.object(
+            storage, "record_search_observations", side_effect=RuntimeError("write failed")
+        ),
         pytest.raises(RuntimeError, match="write failed"),
     ):
         await run(settings, storage)

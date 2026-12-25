@@ -1,12 +1,104 @@
-"""Shared source_listings operations used by both storage and pipeline_repo."""
+"""Source observations and membership links within the caller's transaction."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
 
 import aiosqlite
 from pydantic import HttpUrl
 
+from home_finder.db.listing_projection import apply_source_texts, refresh_merged_projections
 from home_finder.db.merge_safety import MergeBlockedError, ensure_staging_merge
-from home_finder.models import PropertySource
+from home_finder.models import ListingTextEvidence, Property, PropertySource
+
+_INSERT = """
+    INSERT INTO source_listings (
+        unique_id, source, source_id, url, title, price_pcm, bedrooms, address,
+        postcode, latitude, longitude, description, image_url, available_from,
+        first_seen, last_seen, merged_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(unique_id) DO UPDATE SET
+        last_seen = excluded.last_seen,
+        merged_id = COALESCE(excluded.merged_id, merged_id)
+"""
+_REFRESH_DETAILS = """
+    , price_pcm = excluded.price_pcm,
+      title = excluded.title,
+      latitude = COALESCE(excluded.latitude, latitude),
+      longitude = COALESCE(excluded.longitude, longitude),
+      postcode = COALESCE(excluded.postcode, postcode)
+"""
+
+
+def _source_values(
+    prop: Property, now: str, *, canonical: bool
+) -> tuple[str | int | float | None, ...]:
+    return (
+        prop.unique_id,
+        prop.source.value,
+        prop.source_id,
+        str(prop.url),
+        prop.title,
+        prop.price_pcm,
+        prop.bedrooms,
+        prop.address,
+        prop.postcode,
+        prop.latitude,
+        prop.longitude,
+        prop.description,
+        str(prop.image_url) if prop.image_url else None,
+        prop.available_from.isoformat() if prop.available_from else None,
+        prop.first_seen.isoformat(),
+        now,
+        prop.unique_id if canonical else None,
+    )
+
+
+async def retain_source_listings(
+    conn: aiosqlite.Connection,
+    properties: Sequence[Property],
+    *,
+    canonical: bool = False,
+    search_receipt: bool = False,
+) -> None:
+    """Retain portal fields and source text. Only explicit saves establish ownership."""
+    now = datetime.now(UTC).isoformat()
+    statement = _INSERT + _REFRESH_DETAILS + ", image_url = excluded.image_url"
+    if search_receipt:
+        # Unowned search rows can acquire a new slug before their first
+        # promotion. Processing checkpoints must not attest to a real quote.
+        statement += """, is_backfilled = 0,
+            url = CASE WHEN merged_id IS NULL OR is_backfilled THEN excluded.url ELSE url END"""
+    await conn.executemany(
+        statement,
+        [_source_values(prop, now, canonical=canonical) for prop in properties],
+    )
+    linked = await apply_source_texts(
+        conn,
+        (
+            (prop.unique_id, prop.search_text or ListingTextEvidence(description=prop.description))
+            for prop in properties
+        ),
+    )
+    await refresh_merged_projections(
+        conn, linked, observed_ids=None if canonical else {prop.unique_id for prop in properties}
+    )
+
+
+async def link_canonical_listing(
+    conn: aiosqlite.Connection, prop: Property, *, refresh_details: bool = False
+) -> None:
+    """Link a processing checkpoint without replacing its search image or receipt text.
+
+    Waiting and dropped rows retain existing quotes. Promotion to assessment
+    also saves the enriched address fields. Callers persist all merged text
+    together after linking the other sources.
+    """
+    await conn.execute(
+        _INSERT + (_REFRESH_DETAILS if refresh_details else ""),
+        _source_values(prop, datetime.now(UTC).isoformat(), canonical=True),
+    )
 
 
 async def link_source_listings_by_url(

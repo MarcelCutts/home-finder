@@ -1,6 +1,8 @@
 """Tests for image cache utilities."""
 
+import os
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import HttpUrl
@@ -90,8 +92,28 @@ class TestIsPropertyCached:
         (cache_dir / "gallery_000_abc12345.jpg").write_bytes(b"fake image")
         assert is_property_cached(str(tmp_path), "openrent:999")
 
+    def test_partial_and_thumbnail_files_cannot_skip_enrichment(self, tmp_path: Path) -> None:
+        cache = get_cache_dir(str(tmp_path), "openrent:999")
+        cache.mkdir(parents=True)
+        (cache / "gallery_000_12345678.jpg.part").write_bytes(b"partial")
+        (cache / "thumb_gallery_000_12345678.jpg").write_bytes(b"thumbnail")
+        assert not is_property_cached(str(tmp_path), "openrent:999")
+        assert copy_cached_images(str(tmp_path), "openrent:999", "zoopla:1") == 1
+        assert not is_property_cached(str(tmp_path), "zoopla:1")
+
 
 class TestSaveAndReadImageBytes:
+    def test_interruption_preserves_previous_bytes(self, tmp_path: Path) -> None:
+        path = tmp_path / "gallery_000_12345678.jpg"
+        path.write_bytes(b"original")
+        with (
+            patch.object(Path, "replace", side_effect=OSError("interrupted")),
+            pytest.raises(OSError, match="interrupted"),
+        ):
+            save_image_bytes(path, b"new")
+        assert list(tmp_path.iterdir()) == [path]
+        assert path.read_bytes() == b"original"
+
     def test_round_trip(self, tmp_path: Path) -> None:
         path = tmp_path / "sub" / "image.jpg"
         data = b"fake image data"
@@ -339,6 +361,95 @@ class TestUrlNormalizationConsistency:
 
 class TestGalleryCacheCoverage:
     """Tests for gallery_cache_coverage()."""
+
+    def test_one_scan_counts_requested_slots_in_order(self, tmp_path: Path) -> None:
+        data_dir, uid = str(tmp_path), "openrent:123"
+        url = "https://example.org/photo.jpg?size=2"
+        other = "https://example.org/photo.jpg?size=3"
+        last = "https://example.org/last.jpg"
+        for index in (7, 12):
+            save_image_bytes(get_cached_image_path(data_dir, uid, url, "gallery", index), b"x")
+        save_image_bytes(get_cached_image_path(data_dir, uid, last, "gallery", 0), b"x")
+        save_image_bytes(get_cached_image_path(data_dir, "zoopla:123", other, "gallery", 0), b"x")
+
+        with patch("os.scandir", wraps=os.scandir) as scan:
+            # The floorplan reserves the final slot. Repeated URLs still occupy two.
+            result = gallery_cache_coverage(
+                data_dir, uid, [url, other, url, last], max_images=4, has_valid_floorplan=True
+            )
+            assert result == (2, 3)
+            scan.assert_called_once_with(get_cache_dir(data_dir, uid))
+
+    def test_only_finished_gallery_files_count(self, tmp_path: Path) -> None:
+        data_dir, uid = str(tmp_path), "openrent:123"
+        url = "https://example.org/photo.jpg"
+        directory = get_cache_dir(data_dir, uid)
+        name = url_to_filename(url, "gallery", 0)
+        (directory / name).mkdir(parents=True)
+        for other in (
+            f".{name}",
+            f".cache-copy-{name}",
+            f"thumb_{name}",
+            f"{name}.partial",
+            f"{name}.part",
+            f"{name}.TMP",
+            f"{name}.temp",
+            name.replace("000_", ""),
+            name.removesuffix(".jpg"),
+            url_to_filename(url, "floorplan", 0),
+            url_to_filename(url, "epc", 0),
+        ):
+            (directory / other).write_bytes(b"x")
+        assert find_cached_file(data_dir, uid, url, "gallery") is None
+        assert gallery_cache_coverage(data_dir, uid, [url]) == (0, 1)
+
+        # The original may have a different index and extension after a merge.
+        original = directory / name.replace("000", "prior.12", 1).replace(".jpg", ".large.avif")
+        original.write_bytes(b"x")
+        assert find_cached_file(data_dir, uid, url, "gallery") == original
+        assert gallery_cache_coverage(data_dir, uid, [url]) == (1, 1)
+        original.unlink()
+        assert gallery_cache_coverage(data_dir, uid, [url]) == (0, 1)
+
+    def test_cache_can_disappear_during_a_scan(self, tmp_path: Path) -> None:
+        data_dir, uid = str(tmp_path), "openrent:123"
+        url = "https://example.org/photo.jpg"
+        assert gallery_cache_coverage(data_dir, uid, [url]) == (0, 1)
+        save_image_bytes(get_cached_image_path(data_dir, uid, url, "gallery", 0), b"x")
+        with patch("os.scandir", side_effect=FileNotFoundError):
+            assert gallery_cache_coverage(data_dir, uid, [url]) == (0, 1)
+            assert find_cached_file(data_dir, uid, url, "gallery") is None
+        assert gallery_cache_coverage(data_dir, uid, [url]) == (1, 1)
+
+    def test_a_vanished_entry_does_not_hide_another_file(self, tmp_path: Path) -> None:
+        data_dir, uid = str(tmp_path), "openrent:123"
+        url = "https://example.org/photo.jpg"
+        path = get_cached_image_path(data_dir, uid, url, "gallery", 1)
+        save_image_bytes(path, b"x")
+        vanished = Mock()
+        vanished.name = url_to_filename(url, "gallery", 0)
+        vanished.is_file.side_effect = FileNotFoundError
+        with os.scandir(path.parent) as entries:
+            remaining = next(entries)
+        with patch("os.scandir") as scan:
+            scan.return_value.__enter__.return_value = [vanished, remaining]
+            assert find_cached_file(data_dir, uid, url, "gallery") == path
+            assert gallery_cache_coverage(data_dir, uid, [url]) == (1, 1)
+
+    @pytest.mark.parametrize(("maximum", "floorplan"), [(0, False), (0, True), (1, True)])
+    def test_no_gallery_allowance_skips_disk(
+        self, tmp_path: Path, maximum: int, floorplan: bool
+    ) -> None:
+        with patch("os.scandir") as scan:
+            result = gallery_cache_coverage(
+                str(tmp_path),
+                "openrent:123",
+                ["https://example.org/photo.jpg"],
+                max_images=maximum,
+                has_valid_floorplan=floorplan,
+            )
+            assert result == (0, 0)
+            scan.assert_not_called()
 
     def test_all_cached(self, tmp_path: Path) -> None:
         """Returns (N, N) when all gallery images are cached."""

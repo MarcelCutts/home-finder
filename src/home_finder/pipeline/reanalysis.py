@@ -72,9 +72,9 @@ async def process_reanalysis_queue(
         logger.info("quality_analysis_not_configured")
         return summary
 
-    requested = await storage.processing.get_reanalysis_queue()
-    queue = requested[: settings.max_reanalyses_per_run]
-    summary.deferred = len(requested) - len(queue)
+    requested = await storage.processing.reanalysis_batch(limit=settings.max_reanalyses_per_run)
+    queue = requested.properties
+    summary.deferred = requested.total - len(queue)
     if not queue:
         logger.info("reanalysis_queue_empty")
         return summary

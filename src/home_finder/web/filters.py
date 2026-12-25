@@ -56,6 +56,11 @@ ADDED_OPTIONS: Final = (
 VALID_ADDED_OPTIONS: Final = {v for v, _, _ in ADDED_OPTIONS}
 
 
+def page_count(total: int, per_page: int) -> int:
+    """Return the last valid page number, including page one for empty results."""
+    return max(1, (total + per_page - 1) // per_page)
+
+
 def _parse_optional_int(value: str | None) -> int | None:
     """Parse a string to int, returning None for empty/whitespace/non-numeric values."""
     if value is None:
@@ -121,9 +126,10 @@ class PropertyFilter(BaseModel):
     def coerce_price(cls, v: object) -> int | None:
         if v is None:
             return None
-        if isinstance(v, int):
-            return v
-        return _parse_optional_int(str(v))
+        parsed = v if isinstance(v, int) else _parse_optional_int(str(v))
+        # Keep the same "ignore invalid input" behavior for integers that
+        # Python accepts but SQLite cannot bind.
+        return parsed if parsed is not None and -(2**63) <= parsed < 2**63 else None
 
     @field_validator("bedrooms", mode="before")
     @classmethod
@@ -245,7 +251,9 @@ class PropertyFilter(BaseModel):
         if not v:
             return []
         if isinstance(v, list):
-            return [t for t in v if isinstance(t, str) and t in VALID_TAGS]
+            # Repeated identical tags cannot strengthen a filter. Deduplicate
+            # before building SQL so expression depth is bounded by VALID_TAGS.
+            return list(dict.fromkeys(t for t in v if isinstance(t, str) and t in VALID_TAGS))
         return []
 
     @field_validator("added", mode="before")

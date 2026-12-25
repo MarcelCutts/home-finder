@@ -199,8 +199,7 @@ async def test_disabled_analysis_persists_home_and_suppresses_delivery(
         await run_pipeline(settings)
 
     boundaries.analyzer_factory.assert_not_called()
-    # The callback runs, but an unrated home creates no sendable alert.
-    assert boundaries.notifier.send_merged_property_notification.call_count == 1
+    boundaries.notifier.send_merged_property_notification.assert_not_awaited()
     async with PropertyStorage(settings.database_path) as storage:
         assert await storage.web.get_property_count() == 1
         run = await storage.runs.get_last_pipeline_run()

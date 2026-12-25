@@ -11,6 +11,13 @@ This page is for an engineer new to the codebase. Read the overview sections for
 - **Covers:** `src/home_finder/pipeline/` and every module it calls
 - **Leaves out:** Dashboard pages, deployment, the fit-score rubric in detail
 
+This walkthrough describes the pinned revision above. For current behaviour,
+see [collection and price changes](pipeline.md#which-record-owns-a-price),
+[queue limits](pipeline.md#queue-limits-and-compatibility) and
+[delivery recovery](operations.md#delivery-recovery). The
+[collection and delivery review](reviews/2026-12-11-collection-and-delivery.md)
+links the regression tests for those changes.
+
 <a id="overview"></a>
 
 ## A run in one minute

@@ -180,6 +180,68 @@ async def test_archiving_during_first_send_preserves_receipt_and_stops_second_pa
     assert storage.deliveries.plan(saved) == plan
 
 
+@pytest.mark.parametrize(
+    "stop,reason",
+    [("archived", "user_archived"), ("rejected", "user_rejected"), ("off_market", "off_market")],
+)
+async def test_reopening_before_the_next_drain_cannot_revive_old_alerts(
+    tmp_path, make_merged_property, make_quality_analysis, stop, reason
+):
+    path = str(tmp_path / "stopped.db")
+    merged = make_merged_property(price_pcm=1850)
+    uid = merged.unique_id
+    async with PropertyStorage(path) as storage:
+        await select(storage, merged, make_quality_analysis(), NotificationPolicy(min_fit_score=0))
+        await storage.detect_and_record_price_change(uid, 1750)
+        keys = await storage.deliveries.pending()
+        assert len(keys) == 2
+        if stop == "off_market":
+            await storage.mark_off_market(uid)
+            await storage.mark_returned_to_market(uid)
+        else:
+            await storage.update_user_status(uid, UserStatus(stop))
+            await storage.update_user_status(uid, UserStatus.INTERESTED)
+
+    async with PropertyStorage(path) as storage:
+        await storage.deliveries.recover()
+        assert await status(storage, uid) == "dashboard_only"
+        assert await storage.deliveries.pending() == []
+        for key in keys:
+            row = await storage.deliveries.get(key)
+            assert (row["state"], row["reason"]) == ("suppressed", reason)
+        # Explicit tracking can admit a future revision without reopening either old one.
+        await storage.update_user_status(uid, UserStatus.INTERESTED)
+        await storage.detect_and_record_price_change(uid, 1650)
+        (revision,) = await storage.deliveries.pending()
+        assert revision.startswith("price:") and revision not in keys
+
+
+@pytest.mark.parametrize("stop", ["archived", "off_market"])
+async def test_suppression_failure_rolls_back_owner_or_market_change(
+    storage, make_merged_property, make_quality_analysis, stop
+):
+    merged = make_merged_property()
+    uid = merged.unique_id
+    before = await select(
+        storage, merged, make_quality_analysis(), NotificationPolicy(min_fit_score=0)
+    )
+    async with storage._transaction() as conn:
+        await conn.execute("""CREATE TRIGGER fail_stop BEFORE UPDATE ON notification_deliveries
+            WHEN NEW.state='suppressed' BEGIN SELECT RAISE(ABORT,'stop failed'); END""")
+    with pytest.raises(aiosqlite.IntegrityError, match="stop failed"):
+        if stop == "off_market":
+            await storage.mark_off_market(uid)
+        else:
+            await storage.update_user_status(
+                uid, UserStatus.ARCHIVED, source="telegram", telegram_update_id=123
+            )
+    assert await storage.get_status_history(uid) == []
+    detail = await storage.web.get_property_detail(uid)
+    assert detail["user_status"] == "new" and not detail["is_off_market"]
+    assert await status(storage, uid) == "pending"
+    assert await storage.deliveries.get(before["event_key"]) == before
+
+
 async def test_prior_discovery_enables_price_update_below_current_cutoff(
     storage, make_merged_property, make_quality_analysis
 ):
@@ -264,7 +326,9 @@ async def test_price_updates_for_explicitly_tracked_dashboard_only_homes(
     assert await status(storage, merged.unique_id) == "dashboard_only"
 
 
-@pytest.mark.parametrize("state", ["queued", "ready", "waiting", "blocked", "sending", "uncertain"])
+@pytest.mark.parametrize(
+    "state", ["queued", "ready", "waiting", "blocked", "sending", "uncertain", "review"]
+)
 async def test_archiving_stops_only_known_unsent_parts_preserving_plan_and_receipts(
     storage, make_merged_property, make_quality_analysis, state
 ):
@@ -289,13 +353,16 @@ async def test_archiving_stops_only_known_unsent_parts_preserving_plan_and_recei
         )
     before = await storage.deliveries.get(key)
     await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
+    after = await storage.deliveries.get(key)
     sender, bot = notifier(storage)
     assert not await deliver(sender, storage.deliveries, key)
     assert not bot.mock_calls
-    after = await storage.deliveries.get(key)
+    assert await storage.deliveries.get(key) == after
     for field in ("plan_json", "plan_sha256", "receipts_json", "next_part", "selection_json"):
         assert after[field] == before[field]
     if state in {"sending", "uncertain"}:
+        assert after == {**before, "stop_reason": "user_archived"}
+    elif state == "review":
         assert after == before
     else:
         assert after["state"] == "suppressed" and after["reason"] == "user_archived"
@@ -310,9 +377,75 @@ async def test_claim_rechecks_archive_after_planning(
     )
     plan = DeliveryPlan(parts=(DeliveryPart(method="message", payload={"text": "fixture"}),))
     await storage.deliveries.prepare(row["event_key"], "123456:123", plan)
-    await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
+    # Older databases can still have a ready delivery on an archived home.
+    async with storage._transaction() as conn:
+        await conn.execute(
+            "UPDATE properties SET user_status='archived' WHERE unique_id=?", (merged.unique_id,)
+        )
     assert not await storage.deliveries.claim(row["event_key"], "123456:123", 0)
     assert (await storage.deliveries.get(row["event_key"]))["reason"] == "user_archived"
+
+
+@pytest.mark.parametrize("reopen_before_settlement", [False, True])
+@pytest.mark.parametrize("outcome", ["acknowledged", "waiting", "blocked"])
+async def test_stopped_in_flight_part_settles_before_the_next_alert_can_start(
+    storage, make_merged_property, make_quality_analysis, outcome, reopen_before_settlement
+):
+    merged = make_merged_property()
+    row = await select(
+        storage, merged, make_quality_analysis(), NotificationPolicy(min_fit_score=0)
+    )
+    key = row["event_key"]
+    part = DeliveryPart(method="message", payload={"text": "fixture"})
+    await storage.deliveries.prepare(key, "123456:123", DeliveryPlan(parts=(part, part)))
+    assert await storage.deliveries.claim(key, "123456:123", 0)
+    await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
+    assert (await storage.deliveries.get(key))["state"] == "sending"
+    if reopen_before_settlement:
+        await storage.update_user_status(merged.unique_id, UserStatus.NEW)
+    if outcome == "acknowledged":
+        await storage.deliveries.acknowledge(key, 0, [11])
+    else:
+        await storage.deliveries.fail(key, 0, outcome, "fixture", retry_after=60)
+    if not reopen_before_settlement:
+        await storage.update_user_status(merged.unique_id, UserStatus.NEW)
+    saved = await storage.deliveries.get(key)
+    assert (saved["state"], saved["reason"]) == ("suppressed", "user_archived")
+    assert json.loads(saved["receipts_json"]) == ([[11]] if outcome == "acknowledged" else [])
+    assert bool(saved["retry_at"]) == (outcome == "waiting")
+    assert await status(storage, merged.unique_id) == "dashboard_only"
+
+
+@pytest.mark.parametrize("action", ["retry", "acknowledge"])
+async def test_stop_survives_interrupted_dispatch_and_operator_reconciliation(
+    tmp_path, make_merged_property, make_quality_analysis, action
+):
+    path = str(tmp_path / "interrupted.db")
+    merged = make_merged_property()
+    async with PropertyStorage(path) as storage:
+        row = await select(
+            storage, merged, make_quality_analysis(), NotificationPolicy(min_fit_score=0)
+        )
+        key = row["event_key"]
+        part = DeliveryPart(method="message", payload={"text": "fixture"})
+        await storage.deliveries.prepare(key, "123456:123", DeliveryPlan(parts=(part, part)))
+        assert await storage.deliveries.claim(key, "123456:123", 0)
+        await storage.update_user_status(merged.unique_id, UserStatus.ARCHIVED)
+        await storage.update_user_status(merged.unique_id, UserStatus.INTERESTED)
+
+    async with PropertyStorage(path) as storage:
+        await storage.deliveries.recover()
+        interrupted = await storage.deliveries.get(key)
+        assert interrupted["state"] == "uncertain"
+        assert interrupted["stop_reason"] == "user_archived"
+        assert await storage.deliveries.pending() == []
+        ids = [11] if action == "acknowledge" else None
+        await storage.deliveries.resolve(key, action, "test-receipt-log", message_ids=ids)
+        saved = await storage.deliveries.get(key)
+        assert (saved["state"], saved["reason"]) == ("suppressed", "user_archived")
+        assert json.loads(saved["receipts_json"]) == ([ids] if ids else [])
+        assert await storage.deliveries.pending() == []
+        assert await status(storage, merged.unique_id) == "dashboard_only"
 
 
 @pytest.mark.parametrize("stopped", ["archived", "rejected", "off_market"])

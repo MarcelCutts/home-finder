@@ -9,24 +9,33 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
 import aiosqlite
 
-from home_finder.db.delivery import DeliveryRepository, enqueue_price_drop
+from home_finder.db.delivery import (
+    DeliveryRepository,
+    suppress_stopped_deliveries,
+)
 from home_finder.db.enrichment_recovery import request_enrichment_recovery
-from home_finder.db.image_ops import upsert_property_images
-from home_finder.db.listing_text import (
-    apply_source_text,
+from home_finder.db.image_ops import (
+    load_images_by_property,
+    load_property_images,
+    upsert_property_images,
+)
+from home_finder.db.listing_projection import (
+    SourceMembership,
+    apply_source_texts,
     persist_merged_text,
-    refresh_merged_text,
+    projected_price_range,
+    refresh_merged_projections,
     text_from_property_row,
     text_from_source_row,
 )
 from home_finder.db.merge_safety import MergeBlockedError, ensure_staging_merge, staging_blockers
 from home_finder.db.migrations import run_migrations
+from home_finder.db.price_changes import record_price_changes
 from home_finder.db.processing_repo import ProcessingRepository
 from home_finder.db.row_mappers import (
     build_base_insert,
@@ -35,9 +44,10 @@ from home_finder.db.row_mappers import (
     row_to_property,
 )
 from home_finder.db.runs import RunRepository
-from home_finder.db.source_listing_ops import link_source_listings_by_url
+from home_finder.db.source_listing_ops import link_source_listings_by_url, retain_source_listings
 from home_finder.db.spend import SpendRepository
-from home_finder.db.web_queries import WebQueryService
+from home_finder.db.sql import id_batches
+from home_finder.db.web_queries import WebQueryService, register_dashboard_functions
 from home_finder.filters.fit_score import compute_fit_score
 from home_finder.logging import get_logger
 from home_finder.models import (
@@ -117,10 +127,9 @@ class PropertyStorage:
         self._writing = False
         self._connection_failed = False
         self._ensure_directory()
-        self._web = WebQueryService(self._read_connection, self.get_property_images)
+        self._web = WebQueryService(self._read_connection)
         self._processing = ProcessingRepository(
             self._read_connection,
-            self.get_property_images,
             self.save_quality_analysis,
             self._transaction,
         )
@@ -180,6 +189,7 @@ class PropertyStorage:
                 await _settle(open_connection())
                 assert self._conn is not None
                 self._conn.row_factory = aiosqlite.Row
+                await register_dashboard_functions(self._conn)
                 for pragma in _CONNECTION_PRAGMAS:
                     await _execute_control(self._conn, pragma)
             except BaseException:
@@ -409,8 +419,13 @@ class PropertyStorage:
             """,
                 values,
             )
-            # Keep source_listings in sync
-            await self._upsert_source_listing(conn, prop, merged_id=prop.unique_id)
+            try:
+                await retain_source_listings(conn, [prop], canonical=True)
+            except aiosqlite.OperationalError as exc:
+                # Legacy callers can seed properties before migration 004.
+                # That migration backfills their canonical listings.
+                if str(exc) != "no such table: source_listings":
+                    raise
 
         logger.debug("property_saved", unique_id=prop.unique_id)
 
@@ -556,10 +571,7 @@ class PropertyStorage:
             return set()
         async with self._read_connection() as conn:
             seen: set[str] = set()
-            chunk_size = 500
-            for i in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[i : i + chunk_size]
-                placeholders = ",".join("?" * len(chunk))
+            for placeholders, chunk in id_batches(unique_ids):
                 cursor = await conn.execute(
                     f"SELECT unique_id FROM source_listings"
                     f" WHERE unique_id IN ({placeholders}) AND merged_id IS NOT NULL",
@@ -661,28 +673,25 @@ class PropertyStorage:
                 logger.debug("loaded_dedup_anchors", count=0, days=days)
                 return []
 
-            # Batch-load source_listings for all properties
-            unique_ids = [row["unique_id"] for row in rows]
-            sl_by_merged: dict[str, list[aiosqlite.Row]] = {}
-            chunk_size = 500
-            for i in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[i : i + chunk_size]
-                placeholders = ",".join("?" * len(chunk))
-                sl_cursor = await conn.execute(
+            # Reconstruct one group at a time so a long lookback neither retains
+            # every member row nor decodes the entire archive without yielding.
+            homes = {row["unique_id"]: row for row in rows}
+            results: list[MergedProperty] = []
+            for placeholders, chunk in id_batches(homes):
+                members: dict[str, list[aiosqlite.Row]] = {}
+                async with conn.execute(
                     f"SELECT * FROM source_listings WHERE merged_id IN ({placeholders})",
                     chunk,
+                ) as cursor:
+                    for listing in await cursor.fetchall():
+                        members.setdefault(listing["merged_id"], []).append(listing)
+                images = await load_images_by_property(conn, chunk)
+                results.extend(
+                    row_to_merged_property(
+                        homes[uid], source_listings=members.get(uid), images=images.get(uid, ())
+                    )
+                    for uid in chunk
                 )
-                for sl in await sl_cursor.fetchall():
-                    sl_by_merged.setdefault(sl["merged_id"], []).append(sl)
-
-            results = [
-                await row_to_merged_property(
-                    row,
-                    source_listings=sl_by_merged.get(row["unique_id"]),
-                    get_property_images=partial(self.get_property_images, _conn=conn),
-                )
-                for row in rows
-            ]
 
             logger.debug(
                 "loaded_dedup_anchors",
@@ -698,7 +707,7 @@ class PropertyStorage:
         *,
         absorbed_ids: list[str] | None = None,
         _conn: aiosqlite.Connection | None = None,
-    ) -> None:
+    ) -> int | None:
         """Update golden record's denormalized caches from source_listings.
 
         Called after cross-run dedup links new source listings to an anchor.
@@ -712,17 +721,32 @@ class PropertyStorage:
                 source rows owned by an absorbed staging property move together.
                 Established properties and protected histories require review.
             _conn: Explicitly join an owning merge transaction.
+
+        Returns the lowest newly linked platform quote if it beats the
+        selected rent. The caller decides whether to record a revision.
         """
         absorbed_ids = sorted(set(absorbed_ids or []) - {existing_unique_id})
         async with self._transaction(conn=_conn) as conn:
-            cursor = await conn.execute(
-                "SELECT unique_id FROM source_listings WHERE merged_id = ?",
-                (existing_unique_id,),
-            )
-            previous_members = {row[0] for row in await cursor.fetchall()}
-            # Link absorbed source listings to this golden record
             if absorbed_ids:
                 await ensure_staging_merge(conn, existing_unique_id, absorbed_ids)
+            async with conn.execute(
+                """SELECT p.price_pcm, p.min_price, p.max_price, p.sources, p.source_urls,
+                          p.source, p.url, sl.unique_id AS member_id, sl.source AS member_source
+                   FROM properties p LEFT JOIN source_listings sl ON sl.merged_id = p.unique_id
+                   WHERE p.unique_id = ?""",
+                (existing_unique_id,),
+            ) as cursor:
+                previous = list(await cursor.fetchall())
+            if not previous:
+                logger.warning("update_merged_sources_missing_home", unique_id=existing_unique_id)
+                return None
+            home = previous[0]
+            declared = SourceMembership.from_row(home)
+            if not declared.valid:
+                raise MergeBlockedError({existing_unique_id: ["invalid_source_membership"]})
+            previous_members = {r["member_id"] for r in previous if r["member_id"] is not None}
+            # Link absorbed source listings to this golden record
+            if absorbed_ids:
                 await conn.executemany(
                     "UPDATE source_listings SET merged_id = ? WHERE unique_id = ? OR merged_id = ?",
                     [(existing_unique_id, uid, uid) for uid in absorbed_ids],
@@ -730,21 +754,33 @@ class PropertyStorage:
 
             # Rebuild denormalized caches from source_listings
             cursor = await conn.execute(
-                """SELECT unique_id, source, url, description, price_pcm
+                """SELECT unique_id, source, url, description, price_pcm, is_backfilled
                    FROM source_listings WHERE merged_id = ?
                    ORDER BY last_seen ASC""",
                 (existing_unique_id,),
             )
-            rows = await cursor.fetchall()
+            rows = list(await cursor.fetchall())
             if not rows:
                 logger.warning("update_merged_sources_no_listings", unique_id=existing_unique_id)
-                return
+                return None
 
             # Deduplicate sources (same platform may appear via multiple listings)
             # ORDER BY last_seen ASC retains the existing URL selection policy.
-            sources = list(dict.fromkeys(r["source"] for r in rows))
-            source_urls = {r["source"]: r["url"] for r in rows}
-            prices = [r["price_pcm"] for r in rows]
+            membership = declared.with_listings(rows)
+            low, high = projected_price_range(home, rows, home["price_pcm"], declared=declared)
+            # Compare only platforms that actually joined under this write lock.
+            # Replaying a merge must not manufacture a second price event.
+            previous_sources = {*declared.sources, *(r["member_source"] for r in previous)}
+            lower_quote = min(
+                (
+                    row["price_pcm"]
+                    for row in rows
+                    if row["source"] not in previous_sources
+                    and not row["is_backfilled"]
+                    and row["price_pcm"] < home["price_pcm"]
+                ),
+                default=None,
+            )
 
             await conn.execute(
                 """
@@ -757,10 +793,10 @@ class PropertyStorage:
                 WHERE unique_id = ?
                 """,
                 (
-                    json.dumps(sources),
-                    json.dumps(source_urls),
-                    min(prices),
-                    max(prices),
+                    json.dumps(membership.sources),
+                    json.dumps(membership.urls),
+                    low,
+                    high,
                     datetime.now(UTC).isoformat(),
                     existing_unique_id,
                 ),
@@ -791,18 +827,26 @@ class PropertyStorage:
         logger.info(
             "merged_sources_updated" if _conn is None else "merge_projection_prepared",
             unique_id=existing_unique_id,
-            sources=sources,
-            min_price=min(prices),
-            max_price=max(prices),
+            sources=membership.sources,
+            min_price=low,
+            max_price=high,
         )
+        return lower_quote
 
     async def absorb_staging_properties(
-        self, anchor_id: str, merged: MergedProperty, *, absorbed_ids: list[str]
+        self,
+        anchor_id: str,
+        merged: MergedProperty,
+        *,
+        absorbed_ids: list[str],
+        select_new_source_price: bool = False,
     ) -> list[str]:
         """Atomically move source membership and retire only unprotected staging rows.
 
         Images on disk are deliberately retained. A failed group leaves both
-        sides and their source memberships intact; no partial merge is applied.
+        sides and their source memberships intact. Live collection also records
+        a lower newly linked quote and any alert here. Maintenance merges
+        preserve the selected price.
         Returns the IDs of property rows actually retired (sources may have no
         promoted property row yet). Established identity merge/split is separate.
         """
@@ -812,7 +856,14 @@ class PropertyStorage:
             async with self._transaction() as conn:
                 if not ids:
                     await ensure_staging_merge(conn, anchor_id, ids)
-                await self.update_merged_sources(anchor_id, merged, absorbed_ids=ids, _conn=conn)
+                lower_quote = await self.update_merged_sources(
+                    anchor_id, merged, absorbed_ids=ids, _conn=conn
+                )
+                changes = []
+                if select_new_source_price and lower_quote is not None:
+                    changes = await record_price_changes(
+                        conn, [(anchor_id, lower_quote, "cross_platform")]
+                    )
                 for uid in ids:
                     async with conn.execute(
                         "DELETE FROM properties WHERE unique_id = ?", (uid,)
@@ -840,6 +891,14 @@ class PropertyStorage:
                 exc_info=True,
             )
             raise
+        for change in changes:
+            change.log()
+            logger.info(
+                "cross_platform_price_drop",
+                anchor_id=anchor_id,
+                change=change.amount,
+                new_price=change.new_price,
+            )
         logger.info(
             "canonical_merge_committed",
             anchor_id=anchor_id,
@@ -895,9 +954,7 @@ class PropertyStorage:
                 values,
             )
             # Keep source_listings in sync — write canonical source
-            await self._upsert_source_listing(
-                conn, merged.canonical, merged_id=merged.canonical.unique_id
-            )
+            await retain_source_listings(conn, [merged.canonical], canonical=True)
             # Link non-canonical source_listings by URL (in-run dedup absorbed sources)
             await link_source_listings_by_url(conn, merged.canonical.unique_id, merged.source_urls)
             await persist_merged_text(conn, merged)
@@ -973,37 +1030,9 @@ class PropertyStorage:
     async def get_property_images(
         self, unique_id: str, *, _conn: aiosqlite.Connection | None = None
     ) -> list[PropertyImage]:
-        """Get all images for a property.
-
-        Args:
-            unique_id: Property unique ID.
-
-        Returns:
-            List of property images.
-        """
+        """Read images from an existing database scope or a new snapshot."""
         async with self._read_connection(conn=_conn) as conn:
-            cursor = await conn.execute(
-                """
-                SELECT source, url, image_type, floorplan_origin
-                FROM property_images
-                WHERE property_unique_id = ?
-                ORDER BY image_type, id
-            """,
-                (unique_id,),
-            )
-            rows = await cursor.fetchall()
-
-            images = []
-            for row in rows:
-                images.append(
-                    PropertyImage(
-                        source=PropertySource(row["source"]),
-                        url=row["url"],
-                        image_type=row["image_type"],
-                        floorplan_origin=row["floorplan_origin"],
-                    )
-                )
-            return images
+            return await load_property_images(conn, unique_id)
 
     async def get_merged_cache_memberships(
         self, property_ids: list[str] | None = None
@@ -1038,40 +1067,9 @@ class PropertyStorage:
     async def get_property_images_and_row(
         self, unique_id: str
     ) -> tuple[list[PropertyImage], Property | None, dict[PropertySource, ListingTextEvidence]]:
-        """Load property images and the property row in a single call.
-
-        Combines get_property_images() and row_to_property() to avoid two
-        separate round-trips when both are needed (e.g. cache loading).
-
-        Args:
-            unique_id: Property unique ID.
-
-        Returns:
-            Tuple of (images, property_or_none, source_text).
-        """
+        """Read the images, property and source text from the same database snapshot."""
         async with self._read_connection() as conn:
-            # Images
-            img_cursor = await conn.execute(
-                """
-                SELECT source, url, image_type, floorplan_origin
-                FROM property_images
-                WHERE property_unique_id = ?
-                ORDER BY image_type, id
-                """,
-                (unique_id,),
-            )
-            img_rows = await img_cursor.fetchall()
-            images = [
-                PropertyImage(
-                    source=PropertySource(r["source"]),
-                    url=r["url"],
-                    image_type=r["image_type"],
-                    floorplan_origin=r["floorplan_origin"],
-                )
-                for r in img_rows
-            ]
-
-            # Property row
+            images = await load_property_images(conn, unique_id)
             prop_cursor = await conn.execute(
                 "SELECT * FROM properties WHERE unique_id = ?",
                 (unique_id,),
@@ -1133,133 +1131,34 @@ class PropertyStorage:
     # Source listings (Layer 1 of golden record pattern)
     # ------------------------------------------------------------------
 
-    async def _upsert_source_listing(
-        self,
-        conn: aiosqlite.Connection,
-        prop: Property,
-        *,
-        merged_id: str | None = None,
-    ) -> None:
-        """Upsert a single property into source_listings (no commit).
+    async def record_search_observations(self, properties: list[Property]) -> None:
+        """Commit an area's receipts, price revisions and delivery decisions together.
 
-        Silently skips if the source_listings table doesn't exist yet
-        (pre-migration 004 DBs that save properties before migrations run).
+        Unselected listings still refresh known prices. New observations do not
+        establish canonical membership or authorize enrichment or analysis.
         """
-        now = datetime.now(UTC).isoformat()
-        try:
-            await conn.execute(
-                """
-            INSERT INTO source_listings (
-                unique_id, source, source_id, url, title, price_pcm,
-                bedrooms, address, postcode, latitude, longitude,
-                description, image_url, available_from, first_seen, last_seen,
-                merged_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(unique_id) DO UPDATE SET
-                price_pcm = excluded.price_pcm,
-                title = excluded.title,
-                image_url = excluded.image_url,
-                last_seen = excluded.last_seen,
-                latitude = COALESCE(excluded.latitude, latitude),
-                longitude = COALESCE(excluded.longitude, longitude),
-                postcode = COALESCE(excluded.postcode, postcode),
-                merged_id = COALESCE(excluded.merged_id, merged_id)
-            """,
-                (
-                    prop.unique_id,
-                    prop.source.value,
-                    prop.source_id,
-                    str(prop.url),
-                    prop.title,
-                    prop.price_pcm,
-                    prop.bedrooms,
-                    prop.address,
-                    prop.postcode,
-                    prop.latitude,
-                    prop.longitude,
-                    prop.description,
-                    str(prop.image_url) if prop.image_url else None,
-                    prop.available_from.isoformat() if prop.available_from else None,
-                    prop.first_seen.isoformat(),
-                    now,
-                    merged_id,
-                ),
+        if not properties:
+            return
+        async with self._transaction() as conn:
+            # Read the previous portal quote before replacing it. The selected
+            # rent can be a lower offer from an entirely different portal.
+            changes = await record_price_changes(
+                conn,
+                [(p.unique_id, p.price_pcm, p.source.value) for p in properties],
+                search_receipts=True,
             )
-        except aiosqlite.OperationalError as e:
-            if "no such table" in str(e).lower():
-                return
-            raise
-        linked_id = await apply_source_text(
-            conn,
-            prop.unique_id,
-            prop.search_text or ListingTextEvidence(description=prop.description),
-        )
-        if linked_id:
-            await refresh_merged_text(conn, linked_id)
+            await retain_source_listings(conn, properties, search_receipt=True)
+        logger.info("source_listings_upserted", count=len(properties))
+        for change in changes:
+            change.log()
 
     async def upsert_source_listings(self, properties: list[Property]) -> int:
-        """Record scraped properties in source_listings (Layer 1).
-
-        Called at scrape time, before any filtering. Updates last_seen
-        and mutable fields for existing listings.
-
-        Returns number of rows upserted.
-        """
+        """Retain source fields for consolidation without recording a new price event."""
         if not properties:
             return 0
         async with self._transaction() as conn:
-            now = datetime.now(UTC).isoformat()
-            rows = [
-                (
-                    p.unique_id,
-                    p.source.value,
-                    p.source_id,
-                    str(p.url),
-                    p.title,
-                    p.price_pcm,
-                    p.bedrooms,
-                    p.address,
-                    p.postcode,
-                    p.latitude,
-                    p.longitude,
-                    p.description,
-                    str(p.image_url) if p.image_url else None,
-                    p.available_from.isoformat() if p.available_from else None,
-                    p.first_seen.isoformat(),
-                    now,
-                )
-                for p in properties
-            ]
-            await conn.executemany(
-                """
-                INSERT INTO source_listings (
-                    unique_id, source, source_id, url, title, price_pcm,
-                    bedrooms, address, postcode, latitude, longitude,
-                    description, image_url, available_from, first_seen, last_seen
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(unique_id) DO UPDATE SET
-                    price_pcm = excluded.price_pcm,
-                    title = excluded.title,
-                    image_url = excluded.image_url,
-                    last_seen = excluded.last_seen,
-                    latitude = COALESCE(excluded.latitude, latitude),
-                    longitude = COALESCE(excluded.longitude, longitude),
-                    postcode = COALESCE(excluded.postcode, postcode)
-                """,
-                rows,
-            )
-            linked_ids = set()
-            for prop in properties:
-                linked_id = await apply_source_text(
-                    conn,
-                    prop.unique_id,
-                    prop.search_text or ListingTextEvidence(description=prop.description),
-                )
-                if linked_id:
-                    linked_ids.add(linked_id)
-            for linked_id in linked_ids:
-                await refresh_merged_text(conn, linked_id)
-        return len(rows)
+            await retain_source_listings(conn, properties)
+        return len(properties)
 
     async def link_source_listings(self, links: list[tuple[str, str]]) -> None:
         """Link source listings to their golden record.
@@ -1273,8 +1172,7 @@ class PropertyStorage:
                 "UPDATE source_listings SET merged_id = ? WHERE unique_id = ?",
                 [(merged_id, uid) for uid, merged_id in links],
             )
-            for merged_id in {merged_id for _, merged_id in links}:
-                await refresh_merged_text(conn, merged_id)
+            await refresh_merged_projections(conn, {merged_id for _, merged_id in links})
 
     async def update_source_text(
         self, source_unique_id: str, evidence: ListingTextEvidence
@@ -1291,9 +1189,8 @@ class PropertyStorage:
             previous = text_from_source_row(row)
             if merge_listing_text(previous, evidence) == previous:
                 return False
-            linked_id = await apply_source_text(conn, source_unique_id, evidence)
-            if linked_id:
-                await refresh_merged_text(conn, linked_id)
+            linked = await apply_source_texts(conn, [(source_unique_id, evidence)])
+            await refresh_merged_projections(conn, linked)
         return True
 
     async def get_all_known_source_ids(self) -> dict[str, set[str]]:
@@ -1508,6 +1405,7 @@ class PropertyStorage:
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (unique_id, from_status, new_status.value, note, source, telegram_update_id),
             )
+            await suppress_stopped_deliveries(conn, unique_id)
         logger.debug(
             "user_status_updated",
             unique_id=unique_id,
@@ -1583,125 +1481,12 @@ class PropertyStorage:
         Returns change_amount (negative = drop) or None if no change / not found.
         """
         async with self._transaction() as conn:
-            cursor = await conn.execute(
-                "SELECT price_pcm, source FROM properties WHERE unique_id = ?",
-                (unique_id,),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                return None
-            if source is not None and source not in {row["source"], "cross_platform"}:
-                # A cheaper quote from a different portal is not a reduction
-                # by this listing. Cross-source selection is a separate policy.
-                logger.warning("price_observation_source_mismatch", unique_id=unique_id)
-                return None
-            old_price = row["price_pcm"]
-            if old_price == new_price:
-                return None
-
-            change_amount = new_price - old_price
-            # Keep the actual canonical source observation in sync. Never
-            # rewrite a source listing owned by a different golden record.
-            if source != "cross_platform":
-                await conn.execute(
-                    "UPDATE source_listings SET price_pcm = ? "
-                    "WHERE unique_id = ? AND (merged_id = ? OR merged_id IS NULL)",
-                    (new_price, unique_id, unique_id),
-                )
-            prices_cursor = await conn.execute(
-                "SELECT price_pcm FROM source_listings WHERE merged_id = ? "
-                "AND (? OR unique_id != ?)",
-                (unique_id, source == "cross_platform", unique_id),
-            )
-            # Use attributed retained prices, not an old unattributed range.
-            # Freshness/availability eligibility and projection revisions are PR08b.
-            prices = [new_price, *(r[0] for r in await prices_cursor.fetchall())]
-            history_cursor = await conn.execute(
-                """INSERT INTO price_history
-                   (property_unique_id, old_price, new_price, change_amount, source)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (unique_id, old_price, new_price, change_amount, source),
-            )
-            await conn.execute(
-                "UPDATE properties SET price_pcm = ?, min_price = ?, max_price = ?, "
-                "price_drop_notified = 0 WHERE unique_id = ?",
-                (new_price, min(prices), max(prices), unique_id),
-            )
-
-            # Supersede only price alerts with known unsent outcomes. An
-            # in-flight/uncertain alert retains its receipts and requires review.
-            await conn.execute(
-                """UPDATE notification_deliveries SET state='suppressed',
-                reason='superseded_price',updated_at=CURRENT_TIMESTAMP
-                WHERE property_id=? AND kind='price_drop' AND next_part=0
-                  AND state IN ('queued','ready','waiting','blocked')""",
-                (unique_id,),
-            )
-            if change_amount < 0:
-                # Queue updates for prior discovery or explicit tracking. Pending
-                # discoveries gate dispatch until acknowledged unless tracked.
-                assert history_cursor.lastrowid is not None
-                await enqueue_price_drop(
-                    conn, unique_id, history_cursor.lastrowid, old_price, new_price
-                )
-
-            # Recompute value rating and fit_score for the new price
-            qa_cursor = await conn.execute(
-                "SELECT q.analysis_json, p.postcode, p.bedrooms "
-                "FROM quality_analyses q "
-                "JOIN properties p ON p.unique_id = q.property_unique_id "
-                "WHERE q.property_unique_id = ?",
-                (unique_id,),
-            )
-            qa_row = await qa_cursor.fetchone()
-            if qa_row and qa_row["analysis_json"]:
-                try:
-                    from home_finder.analysis.analyzer import assess_value
-
-                    analysis = json.loads(qa_row["analysis_json"])
-                    new_value = assess_value(new_price, qa_row["postcode"], qa_row["bedrooms"] or 0)
-                    value_dict = analysis.get("value") or {}
-                    value_dict.update(
-                        {
-                            "area_average": new_value.area_average,
-                            "difference": new_value.difference,
-                            "rating": new_value.rating,
-                            "note": new_value.note,
-                            "quality_adjusted_rating": None,
-                            "quality_adjusted_note": "",
-                        }
-                    )
-                    analysis["value"] = value_dict
-                    updated_json = json.dumps(analysis)
-
-                    # Recompute fit_score
-                    from home_finder.filters.fit_score import FIT_SCORE_VERSION
-
-                    fit = compute_fit_score(
-                        analysis, qa_row["bedrooms"] or 0, postcode=qa_row["postcode"]
-                    )
-
-                    await conn.execute(
-                        "UPDATE quality_analyses "
-                        "SET analysis_json = ?, fit_score = ?, fit_score_version = ? "
-                        "WHERE property_unique_id = ?",
-                        (updated_json, fit, FIT_SCORE_VERSION, unique_id),
-                    )
-                except (json.JSONDecodeError, TypeError, ImportError):
-                    logger.debug(
-                        "value_recompute_skipped",
-                        unique_id=unique_id,
-                        reason="json_or_import_error",
-                    )
-
-        logger.info(
-            "price_change_detected",
-            unique_id=unique_id,
-            old_price=old_price,
-            new_price=new_price,
-            change=change_amount,
-        )
-        return int(change_amount)
+            changes = await record_price_changes(conn, [(unique_id, new_price, source)])
+        if not changes:
+            return None
+        change = changes[0]
+        change.log()
+        return change.amount
 
     async def get_price_history(self, unique_id: str) -> list[dict[str, Any]]:
         """Get price change history for a property, newest first."""
@@ -1710,7 +1495,7 @@ class PropertyStorage:
                 """SELECT old_price, new_price, change_amount, source, detected_at
                    FROM price_history
                    WHERE property_unique_id = ?
-                   ORDER BY detected_at DESC""",
+                   ORDER BY detected_at DESC, id DESC""",
                 (unique_id,),
             )
             rows = await cursor.fetchall()
@@ -1819,6 +1604,8 @@ class PropertyStorage:
                 """,
                 (now, reason, unique_id),
             )
+            if cursor.rowcount:
+                await suppress_stopped_deliveries(conn, unique_id)
         updated = cursor.rowcount > 0
         if updated:
             logger.info(

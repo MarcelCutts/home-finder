@@ -210,7 +210,134 @@ class TestDetectAndRecordPriceChange:
         assert row["price_drop_notified"] == 0
 
 
+class TestSecondaryQuotes:
+    async def test_secondary_revisions_change_the_range_without_announcing_a_drop(
+        self, storage, make_merged_property, make_property
+    ):
+        home = make_merged_property(
+            sources=(PropertySource.OPENRENT, PropertySource.ZOOPLA),
+            price_pcm=1850,
+            max_price=2050,
+        )
+        other = make_property(
+            source=PropertySource.ZOOPLA,
+            url=home.source_urls[PropertySource.ZOOPLA],
+            price_pcm=2050,
+        )
+        await storage.upsert_source_listings([other])
+        await storage.save_merged_property(home)
+        await storage.mark_notified(home.unique_id)
+
+        for price in (2100, 1650, 1850):
+            await storage.record_search_observations(
+                [other.model_copy(update={"price_pcm": price})]
+            )
+            card = await storage.web.get_property_card(home.unique_id)
+            assert card["price_pcm"] == 1850
+            assert (card["min_price"], card["max_price"]) == (min(price, 1850), max(price, 1850))
+        assert await storage.get_price_history(home.unique_id) == []
+        assert (await storage.deliveries.report())["counts"] == {}
+
+    async def test_incomplete_membership_preserves_unattributed_bounds(
+        self, storage, make_merged_property, make_property
+    ):
+        home = make_merged_property(
+            sources=(PropertySource.OPENRENT, PropertySource.ZOOPLA, PropertySource.RIGHTMOVE),
+            price_pcm=1850,
+            min_price=1700,
+            max_price=2200,
+        )
+        other = make_property(
+            source=PropertySource.ZOOPLA,
+            url=home.source_urls[PropertySource.ZOOPLA],
+            price_pcm=1700,
+        )
+        await storage.upsert_source_listings([other])
+        await storage.save_merged_property(home)
+        # No provider row for Rightmove. Preserve both known bounds until it is linked.
+        await storage.record_search_observations([other.model_copy(update={"price_pcm": 1950})])
+        card = await storage.web.get_property_card(home.unique_id)
+        assert (card["min_price"], card["max_price"]) == (1700, 2200)
+        await storage.record_search_observations([other.model_copy(update={"price_pcm": 2250})])
+        card = await storage.web.get_property_card(home.unique_id)
+        assert (card["min_price"], card["max_price"]) == (1700, 2250)
+        await storage.record_search_observations(
+            [
+                home.canonical.model_copy(update={"price_pcm": 1800}),
+                other.model_copy(update={"price_pcm": 2000}),
+            ]
+        )
+        card = await storage.web.get_property_card(home.unique_id)
+        assert card["price_pcm"] == 1800
+        assert (card["min_price"], card["max_price"]) == (1700, 2250)
+
+    async def test_new_quote_preserves_cross_platform_selection_and_pending_alert(
+        self, storage, merged_a, make_property
+    ):
+        await storage.save_merged_property(merged_a)
+        await storage.mark_notified(merged_a.unique_id)
+        other = make_property(source=PropertySource.ZOOPLA, price_pcm=1750)
+        await storage.upsert_source_listings([other])
+        await storage.link_source_listings([(other.unique_id, merged_a.unique_id)])
+        await storage.detect_and_record_price_change(merged_a.unique_id, 1750, "cross_platform")
+        (key,) = await storage.deliveries.pending()
+        before = await storage.deliveries.get(key)
+        await storage.record_search_observations([other.model_copy(update={"price_pcm": 2100})])
+        card = await storage.web.get_property_card(merged_a.unique_id)
+        assert card["price_pcm"] == 1750
+        assert (card["min_price"], card["max_price"]) == (1750, 2100)
+        # An anchor read or later merge must not erase the selected price
+        # when it no longer matches any portal's current quote.
+        (anchor,) = await storage.get_recent_properties_for_dedup(days=None)
+        assert (anchor.min_price, anchor.max_price) == (1750, 2100)
+        extra = make_property(source=PropertySource.RIGHTMOVE, price_pcm=2000)
+        await storage.upsert_source_listings([extra])
+        await storage.update_merged_sources(
+            merged_a.unique_id, anchor, absorbed_ids=[extra.unique_id]
+        )
+        card = await storage.web.get_property_card(merged_a.unique_id)
+        assert (card["price_pcm"], card["min_price"], card["max_price"]) == (1750, 1750, 2100)
+        assert len(await storage.get_price_history(merged_a.unique_id)) == 1
+        assert await storage.deliveries.get(key) == before
+
+
 class TestGetPriceHistory:
+    async def test_same_second_revisions_agree_on_the_latest_price(self, storage, prop_a):
+        await storage.save_property(prop_a)
+        await storage.mark_notified(prop_a.unique_id)
+        await storage.record_search_observations(
+            [prop_a.model_copy(update={"price_pcm": 1700}), prop_a]
+        )
+        # SQLite's default timestamps only have second precision.
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE price_history SET detected_at = '2026-11-01 09:00:00'")
+
+        history = await storage.get_price_history(prop_a.unique_id)
+        assert [revision["change_amount"] for revision in history] == [200, -200]
+        card = await storage.web.get_property_card(prop_a.unique_id)
+        assert card["last_price_change"] == 200
+        assert card["price_pcm"] == 1900
+        assert await storage.deliveries.pending() == []
+
+    @pytest.mark.parametrize("damaged", ["{", "[]", '{"value":"invalid"}', '{"value":"null"}'])
+    async def test_unreadable_old_assessment_cannot_lose_a_price_change(
+        self, storage, merged_a, damaged
+    ):
+        await storage.save_merged_property(merged_a)
+        await storage.save_quality_analysis(merged_a.unique_id, _make_analysis())
+        async with storage._transaction() as conn:
+            await conn.execute("UPDATE quality_analyses SET analysis_json = ?", (damaged,))
+        await storage.record_search_observations(
+            [merged_a.canonical.model_copy(update={"price_pcm": 1700})]
+        )
+        assert (await storage.get_price_history(merged_a.unique_id))[0]["change_amount"] == -200
+        async with storage._read_connection() as conn:
+            row = await (
+                await conn.execute("SELECT analysis_json, fit_score FROM quality_analyses")
+            ).fetchone()
+            assert row[0] == damaged
+            assert row[1] is None
+
     @pytest.mark.asyncio
     async def test_empty(self, storage: PropertyStorage, merged_a: MergedProperty) -> None:
         await storage.save_merged_property(merged_a)
@@ -379,3 +506,37 @@ class TestValueRecomputeOnPriceChange:
         row = await cursor.fetchone()
         data = json.loads(row["analysis_json"])
         assert data["value"]["quality_adjusted_rating"] is None
+
+
+@pytest.mark.parametrize("source", [PropertySource.RIGHTMOVE, PropertySource.ZOOPLA])
+async def test_merge_remembers_portals_declared_before_links_were_available(
+    storage, make_merged_property, make_property, source
+):
+    home = make_merged_property(
+        sources=(PropertySource.OPENRENT, PropertySource.RIGHTMOVE),
+        source_id="42",
+        price_pcm=2000,
+        max_price=2200,
+    )
+    await storage.save_merged_property(home)
+    await storage.mark_notified(home.unique_id)
+    existing = source == PropertySource.RIGHTMOVE
+    if existing:
+        # A legacy home can have just its source URLs and no normalized rows.
+        async with storage._transaction() as conn:
+            await conn.execute("DELETE FROM source_listings")
+    incoming = make_property(source=source, source_id="42", price_pcm=1950)
+    await storage.upsert_source_listings([incoming])
+    await storage.absorb_staging_properties(
+        home.unique_id, home, absorbed_ids=[incoming.unique_id], select_new_source_price=True
+    )
+
+    card = await storage.web.get_property_card(home.unique_id)
+    (anchor,) = await storage.get_recent_properties_for_dedup()
+    for platform, url in home.source_urls.items():
+        assert card["source_urls_dict"][platform.value] == str(url)
+        assert anchor.source_urls[platform] == url
+    assert card["max_price"] == anchor.max_price == 2200
+    assert card["price_pcm"] == (2000 if existing else 1950)
+    assert len(await storage.get_price_history(home.unique_id)) == (0 if existing else 1)
+    assert len(await storage.deliveries.pending()) == (0 if existing else 1)

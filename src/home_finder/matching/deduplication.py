@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from pydantic import HttpUrl
+
 from home_finder.logging import get_logger
 from home_finder.matching.scoring import MatchScore, calculate_match_score, is_full_postcode
 from home_finder.models import MergedProperty, Property, PropertyImage, PropertySource
@@ -329,15 +331,12 @@ class Deduplicator:
         canonical = _build_best_canonical(sorted_mps)
 
         # Combine sources and URLs (dedup by source)
-        all_sources: list[PropertySource] = []
-        all_source_urls = dict(sorted_mps[0].source_urls)
-        for src in sorted_mps[0].sources:
-            all_sources.append(src)
-        for mp in sorted_mps[1:]:
-            for src in mp.sources:
-                if src not in all_source_urls:
-                    all_sources.append(src)
-                    all_source_urls[src] = mp.source_urls[src]
+        # Historical homes can name portals whose URL was never retained.
+        all_sources = list(dict.fromkeys(src for mp in sorted_mps for src in mp.sources))
+        all_source_urls: dict[PropertySource, HttpUrl] = {}
+        for mp in sorted_mps:
+            for src, url in mp.source_urls.items():
+                all_source_urls.setdefault(src, url)
 
         # Combine text without allowing older/sparse records to erase evidence.
         all_source_text: dict[PropertySource, ListingTextEvidence] = {}

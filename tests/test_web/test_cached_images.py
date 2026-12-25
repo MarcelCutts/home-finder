@@ -33,6 +33,19 @@ class TestImageRoute:
         assert resp.content == b"fake jpeg"
         assert "max-age=31536000" in resp.headers["cache-control"]
 
+    def test_unfinished_image_is_neither_selected_nor_served(
+        self, client: TestClient, settings: Settings
+    ) -> None:
+        uid, url = "openrent:100", "https://example.org/photo.jpg"
+        filename = url_to_filename(url, "gallery", 0) + ".part"
+        cache = get_cache_dir(settings.data_dir, uid)
+        cache.mkdir(parents=True)
+        (cache / filename).write_bytes(b"partial")
+
+        assert _resolve_cached_thumbnail(uid, url, settings.data_dir) is None
+        assert _resolve_cached_thumbnail(uid, None, settings.data_dir) is None
+        assert client.get(f"/images/{safe_dir_name(uid)}/{filename}").status_code == 404
+
     def test_returns_404_for_missing_image(self, client: TestClient) -> None:
         resp = client.get("/images/openrent_100/nonexistent.jpg")
         assert resp.status_code == 404

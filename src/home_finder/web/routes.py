@@ -3,7 +3,6 @@
 import asyncio
 import functools
 import json
-import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -33,6 +32,7 @@ from home_finder.data.area_context import (
 )
 from home_finder.data.rental_guidance import GUIDANCE
 from home_finder.db import PropertyStorage
+from home_finder.db.row_mappers import PropertyListItem
 from home_finder.filters.fit_score import (
     FIT_TIERS,
     compute_fit_score_and_breakdown,
@@ -59,6 +59,7 @@ from home_finder.utils.image_cache import (
     find_cached_file,
     find_thumbnail,
     get_cache_dir,
+    is_cached_asset,
     safe_dir_name,
 )
 from home_finder.utils.image_hash import hash_from_disk, hashes_match
@@ -73,6 +74,7 @@ from home_finder.web.filters import (
     VALID_SORT_OPTIONS,
     FilterDep,
     _parse_optional_int,
+    page_count,
 )
 from home_finder.web.verdict import build_verdict, highlights_within_brief, icons_from_brief
 from home_finder.web.working import fit_working
@@ -312,7 +314,7 @@ def _breaks_hard_limit(listing: Mapping[str, Any], settings: Settings) -> bool:
 def _enrich_fit_scores(properties: list[Any], settings: Settings | None = None) -> None:
     """Compute fit_score, fit_breakdown, lifestyle_icons and the brief lead for each property.
 
-    Mutates dicts in place. Reads analysis_json from each property dict.
+    Mutates dicts in place. Reuses the assessment validated by the card query.
     Sets None defaults for properties without analysis data. The brief needs the
     settings; without them it is left out. With them, the card's icons and highlight
     tags are held to the brief, so a card never claims more than the brief does.
@@ -320,18 +322,11 @@ def _enrich_fit_scores(properties: list[Any], settings: Settings | None = None) 
     for prop in properties:
         prop["lead"] = None
         prop["brief_check"] = None
-        analysis_json = prop.get("analysis_json")
-        if not prop.get("is_assessed") or not analysis_json:
+        analysis = prop.get("quality_analysis")
+        if analysis is None:
             prop["fit_score"] = None
             prop["fit_breakdown"] = None
             prop["lifestyle_icons"] = None
-            continue
-        try:
-            analysis = json.loads(analysis_json)
-        except (json.JSONDecodeError, TypeError):
-            prop.setdefault("fit_score", None)
-            prop.setdefault("fit_breakdown", None)
-            prop.setdefault("lifestyle_icons", None)
             continue
         postcode = prop.get("postcode") or ""
         bedrooms = prop.get("bedrooms", 0) or 0
@@ -426,12 +421,26 @@ def _resolve_cached_thumbnail(unique_id: str, image_url: str | None, data_dir: s
     cache_dir = get_cache_dir(data_dir, unique_id)
     if cache_dir.is_dir():
         for f in sorted(cache_dir.iterdir()):
-            if f.name.startswith("gallery_") and f.is_file():
+            if f.name.startswith("gallery_") and is_cached_asset(f):
                 thumb = find_thumbnail(f)
                 serve = thumb or f
                 return f"/images/{safe_id}/{serve.name}"
 
     return None
+
+
+def _prepare_cards(properties: list[PropertyListItem], settings: Settings, data_dir: str) -> None:
+    """Prepare one batch of rendered cards in a worker, including disk lookups."""
+    _enrich_fit_scores(properties, settings)
+    for prop in properties:
+        try:
+            resolved = _resolve_cached_thumbnail(prop["unique_id"], prop.get("image_url"), data_dir)
+        except OSError:
+            # Enrichment can replace a cache directory while the dashboard reads it.
+            logger.debug("thumbnail_lookup_failed", property_id=prop["unique_id"], exc_info=True)
+            continue
+        if resolved:
+            prop["image_url"] = resolved
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -456,22 +465,9 @@ async def dashboard(
         properties, total = await storage.web.get_properties_paginated(
             filters, sort=sort, page=page_val, per_page=per_page
         )
-        total_pages = max(1, math.ceil(total / per_page))
-        if page_val > total_pages:
-            page_val = total_pages
-            properties, total = await storage.web.get_properties_paginated(
-                filters, sort=sort, page=page_val, per_page=per_page
-            )
-        _enrich_fit_scores(properties, request.app.state.settings)
-
-        # Rewrite external CDN thumbnail URLs to locally cached images.
-        # The DB image_url is often a different CDN resolution than the
-        # gallery URL used during caching, so we also try matching any
-        # gallery_000_* file in the cache directory.
-        for prop in properties:
-            resolved = _resolve_cached_thumbnail(prop["unique_id"], prop.get("image_url"), data_dir)
-            if resolved:
-                prop["image_url"] = resolved
+        total_pages = page_count(total, per_page)
+        page_val = min(page_val, total_pages)
+        await asyncio.to_thread(_prepare_cards, properties, request.app.state.settings, data_dir)
     except Exception:
         logger.error("dashboard_query_failed", exc_info=True)
         return templates.TemplateResponse(
@@ -489,18 +485,15 @@ async def dashboard(
         logger.error("map_markers_query_failed", exc_info=True)
         map_markers = []
 
-    # Rewrite external CDN URLs in map markers too, and flag the scored homes whose
-    # popup must not name a fit band.
+    # Popups reuse the grid or pinned card's thumbnail. Keep the original marker
+    # URL as a fallback without scanning every matching home's cache directory.
+    # Flag the scored homes whose popup must not name a fit band.
     settings = request.app.state.settings
     for marker in map_markers:
-        resolved = _resolve_cached_thumbnail(marker["id"], marker.get("image_url"), data_dir)
-        if resolved:
-            marker["image_url"] = resolved
         marker["breaks_limit"] = marker["fit_score"] is not None and _breaks_hard_limit(
             {**marker, "price_pcm": marker["price"]}, settings
         )
-
-    properties_json = json.dumps(map_markers)
+    properties_json = json.dumps(map_markers, separators=(",", ":"))
 
     highlight_values = {h.value for h in PropertyHighlight}
 
@@ -576,7 +569,7 @@ async def serve_cached_image(unique_id: str, filename: str, data_dir: DataDirDep
 
     image_path = get_cache_dir(data_dir, unique_id) / filename
 
-    if not image_path.is_file():
+    if not is_cached_asset(image_path):
         return JSONResponse({"error": "not found"}, status_code=404)
 
     # Determine media type from extension
@@ -607,10 +600,7 @@ async def property_card(
     if not prop:
         return HTMLResponse("", status_code=404)
 
-    _enrich_fit_scores([prop], request.app.state.settings)
-    resolved = _resolve_cached_thumbnail(prop["unique_id"], prop.get("image_url"), data_dir)
-    if resolved:
-        prop["image_url"] = resolved
+    await asyncio.to_thread(_prepare_cards, [prop], request.app.state.settings, data_dir)
 
     return templates.TemplateResponse(
         request,
@@ -930,10 +920,7 @@ async def update_property_status(
     if form.get("source") == "card":
         prop = await storage.web.get_property_card(unique_id)
         if prop:
-            _enrich_fit_scores([prop], request.app.state.settings)
-            resolved = _resolve_cached_thumbnail(prop["unique_id"], prop.get("image_url"), data_dir)
-            if resolved:
-                prop["image_url"] = resolved
+            await asyncio.to_thread(_prepare_cards, [prop], request.app.state.settings, data_dir)
             return templates.TemplateResponse(
                 request,
                 "_property_card.html",

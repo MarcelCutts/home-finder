@@ -67,11 +67,9 @@ async def consolidate_candidates(
     # Map source URLs from new properties to their original unique_id so we
     # can copy cached images from the new source to the anchor after merge.
     new_url_to_unique_id: dict[str, str] = {}
-    new_id_to_price: dict[str, int] = {}
     for mp in analysis_candidates:
         for url in mp.source_urls.values():
             new_url_to_unique_id[str(url)] = mp.canonical.unique_id
-        new_id_to_price[mp.canonical.unique_id] = mp.canonical.price_pcm
 
     # Combine new properties with DB anchors for dedup comparison
     combined_for_dedup = analysis_candidates + db_anchors
@@ -129,7 +127,10 @@ async def consolidate_candidates(
             # under one write lock. A refused group leaves every identity intact.
             try:
                 retired = await storage.absorb_staging_properties(
-                    matched_anchor_id, merged, absorbed_ids=absorbed_ids
+                    matched_anchor_id,
+                    merged,
+                    absorbed_ids=absorbed_ids,
+                    select_new_source_price=True,
                 )
             except MergeBlockedError:
                 deferred_ids.update(candidate_ids)
@@ -140,9 +141,7 @@ async def consolidate_candidates(
                 absorbed_to_anchor[aid] = matched_anchor_id
             anchors_updated += 1
 
-            new_sources_added = [
-                s.value for s in set(merged.sources) - set(original_anchor.sources)
-            ]
+            new_sources = set(merged.sources) - set(original_anchor.sources)
             logger.info(
                 "cross_run_anchor_match",
                 anchor_id=matched_anchor_id,
@@ -150,38 +149,10 @@ async def consolidate_candidates(
                 anchor_postcode=original_anchor.canonical.postcode,
                 anchor_price=original_anchor.canonical.price_pcm,
                 anchor_sources=[s.value for s in original_anchor.sources],
-                new_sources_added=new_sources_added,
+                new_sources_added=sorted(s.value for s in new_sources),
             )
 
-            # Refresh cached media and compare prices when another platform joins.
-            truly_new_sources = set(merged.sources) - set(original_anchor.sources)
-            if truly_new_sources:
-                # Detect cross-platform price drops: if a new source lists at
-                # a lower price than the anchor's DB price, record the change.
-                # Observation-time price checks use source listing IDs, so a
-                # newly matched platform needs this comparison against
-                # the stored anchor.
-                new_source_prices: list[int] = []
-                for url in merged.source_urls.values():
-                    url_str = str(url)
-                    nid = new_url_to_unique_id.get(url_str)
-                    if nid is not None and nid in new_id_to_price:
-                        new_source_prices.append(new_id_to_price[nid])
-                if new_source_prices:
-                    lowest_new_price = min(original_anchor.canonical.price_pcm, *new_source_prices)
-                    change = await storage.detect_and_record_price_change(
-                        matched_anchor_id,
-                        lowest_new_price,
-                        source="cross_platform",
-                    )
-                    if change is not None and change < 0:
-                        logger.info(
-                            "cross_platform_price_drop",
-                            anchor_id=matched_anchor_id,
-                            change=change,
-                            new_price=lowest_new_price,
-                        )
-
+            if new_sources:
                 # Copy cached images from new source(s) to anchor directory
                 if data_dir:
                     original_urls = {str(u) for u in original_anchor.source_urls.values()}
@@ -191,12 +162,12 @@ async def consolidate_candidates(
                             new_source_id = new_url_to_unique_id[url_str]
                             copy_cached_images(data_dir, new_source_id, matched_anchor_id)
 
-                # The merge transaction already queued assessed anchors before
-                # any fallible filesystem copy or price follow-up.
+                # Membership, price decisions and requests are already durable
+                # even if the filesystem copy fails.
                 logger.info(
                     "cross_run_reanalysis_flagged",
                     anchor_id=matched_anchor_id,
-                    added_sources=[s.value for s in truly_new_sources],
+                    added_sources=sorted(s.value for s in new_sources),
                     original_sources=[s.value for s in original_anchor.sources],
                 )
         else:

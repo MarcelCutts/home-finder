@@ -337,24 +337,37 @@ def _make_notify_callback(
 ) -> AssessmentCallback:
     """Build the on_result callback for live pipeline runs (sends Telegram)."""
 
+    def _record_unsent(
+        merged: PropertyAggregate, *, reason: str | None, delivery_state: str | None = None
+    ) -> None:
+        event = (
+            "notification_suppressed" if delivery_state == "suppressed" else "notification_deferred"
+        )
+        metadata = {"reason": reason}
+        if delivery_state is not None:
+            metadata["delivery_state"] = delivery_state
+        logger.info(event, property_id=merged.unique_id, **metadata)
+        if recorder is not None:
+            recorder.record(
+                PropertyEvent(
+                    merged.unique_id, merged.canonical.source.value, event, "notification", metadata
+                )
+            )
+
     async def _notify(
         merged: PropertyAggregate,
         commute_info: CommuteInfo,
         quality_analysis: PropertyQualityAnalysis | None,
     ) -> None:
-        # Skip notification for properties with no images — not useful
+        # Selection committed with the assessment. Missing photos can delay
+        # an eligible alert, but cannot make a suppressed alert retryable.
+        key = f"discovery:{merged.unique_id}"
+        delivery = await storage.deliveries.get(key)
+        if delivery is not None and delivery["state"] == "suppressed":
+            _record_unsent(merged, reason=delivery["reason"], delivery_state="suppressed")
+            return
         if not merged.images and not merged.canonical.image_url:
-            logger.info("notification_deferred", property_id=merged.unique_id, reason="no_images")
-            if recorder is not None:
-                recorder.record(
-                    PropertyEvent(
-                        merged.unique_id,
-                        merged.canonical.source.value,
-                        "notification_deferred",
-                        "notification",
-                        {"reason": "no_images"},
-                    )
-                )
+            _record_unsent(merged, reason="no_images")
             return
 
         commute_minutes = commute_info[0] if commute_info else None
@@ -367,27 +380,22 @@ def _make_notify_callback(
             quality_analysis=quality_analysis,
         )
 
-        uid = merged.canonical.unique_id
-        src = merged.canonical.source.value
         if success:
             counter[0] += 1
             if recorder is not None:
-                recorder.record(PropertyEvent(uid, src, "notified", "notification"))
-        else:
-            if recorder is not None:
-                delivery = await storage.deliveries.get(f"discovery:{uid}")
                 recorder.record(
                     PropertyEvent(
-                        uid,
-                        src,
-                        "notification_deferred",
-                        "notification",
-                        {
-                            "delivery_state": delivery["state"] if delivery else "missing_intent",
-                            "reason": delivery["reason"] if delivery else None,
-                        },
+                        merged.unique_id, merged.canonical.source.value, "notified", "notification"
                     )
                 )
+        elif recorder is not None:
+            # The notifier rechecks eligibility at dispatch and may change the state.
+            delivery = await storage.deliveries.get(key)
+            _record_unsent(
+                merged,
+                reason=delivery["reason"] if delivery else None,
+                delivery_state=delivery["state"] if delivery else "missing_intent",
+            )
 
         await asyncio.sleep(telegram.DELIVERY_PAUSE_SECONDS)
 
